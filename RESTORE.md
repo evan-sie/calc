@@ -119,11 +119,18 @@ use sport exposure and 1.1 contrast. Direct F1 skips software colour denoise
 to shorten processing. The sensor is off between shots. Install
 `libturbojpeg0` for fast direct JPEG encoding. Pillow is the fallback.
 
-Use foot with SIXEL enabled (the default). Each photo appears above its
-upload status. Left jumps to an earlier photo and Right to the latest chat
-line. Press F4 then F5 to browse larger previews, arrows to navigate and F2
-to return. Previews live in RAM for this session only. A stopped or failed
-upload remains visible but does not advance the model conversation.
+Use foot with SIXEL enabled (the default). Messages and photos you send
+appear on the right. Left jumps to an earlier photo and Right to the latest
+chat line. Press F4 then F5 to browse previews. EXE opens a 1:1 crop of the
+original JPEG. Pan with the arrows and press EXE or F2 to fit the photo.
+F2 from the fitted preview returns to chat.
+
+The app holds small previews in memory. It stores the original JPEGs in
+one private, anonymous temporary file under the app user's home directory
+on the SD card. Keep that directory writable and disk-backed. Closing or
+restarting the app releases the file. If storage fails, thumbnails and
+uploads still work without zoom. A stopped or failed upload remains visible
+but does not advance the model conversation.
 
 Tap F3 in chat to attempt the last successful photo again with labeled
 assumptions and conditional results. This sends a text follow-up using the

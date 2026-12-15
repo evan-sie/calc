@@ -3005,3 +3005,22 @@ converts Markdown tables to labeled values and removes code fences,
 backticks and emphasis before wrapping the answer. This leaves the original
 model response and summary events separate. Wi-Fi diagnostics typically
 use one command every two seconds and skip unchanged redraws.
+
+## 2026-12-15 - Chat alignment, native photo zoom and startup
+
+Outgoing messages, photo labels and inline images align right. GPT stays
+on the left. The preview renderer uses an adaptive palette with dithering
+and reserved grayscale shades for fine strokes. It clips the same image
+as you scroll to avoid changing the palette between rows.
+
+Press F4 then F5 to browse photos, EXE to zoom, arrows to pan, and F2
+to return to the fitted image. F2 again returns to chat. This version
+keeps the original upload bytes in a private temporary file on the SD card
+for the session. Only the selected JPEG is decoded at full size while
+zoomed. The viewer never makes a network request.
+
+The SDK imports on the warmup worker so the interface can start sooner.
+If a request arrives during startup, the status shows Preparing GPT.
+Offline tests on the Pi measured about 1.9 MiB of extra process memory for
+ten synthetic photo entries and about 12.5 MiB while zoomed. The process
+returned to its prior memory range after closing the viewer.

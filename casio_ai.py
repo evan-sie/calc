@@ -10,10 +10,6 @@ import socket
 import base64
 import json
 from PIL import Image
-try:
-    from openai import OpenAI
-except ImportError:  # Show an actionable error in the UI if setup is incomplete.
-    OpenAI = None
 import curses
 import textwrap
 from wifi_manager import WifiController
@@ -280,6 +276,7 @@ class ChatState:
         self.label = "GPT"
         self.history = []
         self.photos = []
+        self.originals = photo_history.Originals()
         self.status = "idle"      # idle | working | done | error
         self.step = "..."
         self.wait_start = 0.0
@@ -553,8 +550,21 @@ def add_answer_to_history(text, width):
             chat_history.append(parse_inner_numbers(part, style, bold))
 
 
+class UserLine(list):
+    """A row of outgoing text segments, positioned at the right edge on draw."""
+    __slots__ = ()
+
+
+def add_user_message(text, width):
+    # Leave a visible gutter even when a long prompt wraps onto several rows.
+    limit = max(1, width * 4 // 5)
+    for line in ("You: " + text).splitlines():
+        for part in textwrap.wrap(line, limit, break_on_hyphens=False) or ['']:
+            chat_history.append(UserLine([(part, STYLES['user_input'])]))
+
+
 def parse_and_add_history(text, width, force_style=None):
-    """Keep user input and diagnostic messages literal."""
+    """Keep diagnostic messages literal."""
     style = STYLES['normal'] if force_style is None else force_style
     for line in text.splitlines():
         for part in textwrap.wrap(line, max(1, width - 2), break_on_hyphens=False) or ['']:
@@ -621,6 +631,8 @@ def draw_screen(stdscr, current_input):
         if row >= height - 1:
             break
         cursor_x = 0
+        if isinstance(line_segments, UserLine):
+            cursor_x = max(0, width - sum(len(text) for text, _ in line_segments))
         for text, style in line_segments:
             if cursor_x < width:
                 try:
@@ -638,13 +650,14 @@ def draw_screen(stdscr, current_input):
         hint = f"{max_scroll - scroll_offset} lines below   Right: latest"
     elif chat.status == 'working':
         hint = "Hold F3 to stop"
-    prompt = f"> {current_input}"[-width+1:]
-    if restart_confirm_active:
-        prompt = "> "
+    prompt = "> " if restart_confirm_active else f"> {current_input}"[-width+1:]
+    editing = bool(current_input) and not restart_confirm_active
+    prompt_x = max(0, width - 1 - len(prompt)) if editing else 0
     try:
         if hint and len(prompt) + len(hint) + 2 < width:
-            stdscr.addstr(height - 1, width - len(hint) - 1, hint, STYLES['hint'])
-        stdscr.addstr(height - 1, 0, prompt, STYLES['normal'])
+            hint_x = 0 if editing else width - len(hint) - 1
+            stdscr.addstr(height - 1, hint_x, hint, STYLES['hint'])
+        stdscr.addstr(height - 1, prompt_x, prompt, STYLES['normal'])
     except curses.error:
         pass
     stdscr.refresh()
@@ -661,31 +674,75 @@ def add_photo_to_history(jpeg):
     index = chat.status_index
     if image is None or index is None:
         return
-    chat.photos.append(photo_history.Photo(index + 1, image))
+    location = chat.originals.save(jpeg)
+    chat.photos.append(photo_history.Photo(index + 1, image, location))
     label = f"Photo {len(chat.photos)}   SYM+F5 to view"
-    block = [[(label, STYLES['hint'])]]
+    block = [UserLine([(label, STYLES['hint'])])]
     if photo_history.cell_size():
         block.extend([] for _ in range(photo_history.THUMB_ROWS))
     chat.history[index:index] = block
     chat.status_index += len(block)
 
 
+PAN_KEYS = {curses.KEY_LEFT: (-1, 0), curses.KEY_RIGHT: (1, 0),
+            curses.KEY_UP: (0, -1), curses.KEY_DOWN: (0, 1)}
+
+
+def zoom_photo(stdscr, photo, cell):
+    """Only this modal owns a decoded original. Return to fit on EXE or F2."""
+    zoom = chat.originals.open_zoom(photo.location)
+    if zoom is None:
+        return False
+    try:
+        h, w = stdscr.getmaxyx()
+        box = zoom.bounds(cell, w, h-2)
+        previous = None
+        while True:
+            if previous != box:
+                stdscr.clear()
+                label = f"1:1   Arrows pan   EXE/F2 fit   x{box[0]} y{box[1]}"
+                stdscr.addnstr(0, 0, label, max(0, w-1), STYLES['bold'])
+                stdscr.refresh()
+                zoom.draw(box)
+                previous = box
+            key = stdscr.getch()
+            if chat_is_busy():
+                tick_request(w)
+            if key in (curses.KEY_F2, curses.KEY_ENTER, 10, 27):
+                return True
+            if key == F3_HOLD:
+                cancel_request()
+            if key in PAN_KEYS:
+                box = zoom.bounds(cell, w, h-2, *PAN_KEYS[key])
+    except (OSError, ValueError, MemoryError, curses.error):
+        return False
+    finally:
+        zoom.close()
+
+
 def show_photos(stdscr):
-    """Browse in memory without changing chat, scrolling or network state."""
+    """Browse session previews without changing the chat or its scroll position."""
     global visible_photos
     visible_photos = None
     cell = photo_history.cell_size()
-    # Open the photo in view, or the most recent one below a long answer.
+    # At the bottom, prefer the latest photo even if two are partially visible.
     index = len(chat.photos) - 1
-    for i, photo in enumerate(chat.photos):
-        if photo.first_row + photo_history.THUMB_ROWS > scroll_offset:
-            if photo.first_row < scroll_offset + stdscr.getmaxyx()[0] - 2:
+    bottom = scroll_offset + stdscr.getmaxyx()[0] - 2
+    if bottom < len(chat.history):
+        for i, photo in enumerate(chat.photos):
+            if scroll_offset <= photo.first_row < bottom:
                 index = i
-            break
+                break
+            if photo.first_row <= scroll_offset:
+                index = i
+    zoom_failed = False
     while True:
         h, w = stdscr.getmaxyx()
         stdscr.clear()
-        label = f"Photo {index+1}/{len(chat.photos)}   Left/Right browse   F2 back"
+        zoom_hint = "EXE zoom"
+        if chat.photos and (zoom_failed or chat.photos[index].location is None):
+            zoom_hint = "Zoom unavailable"
+        label = f"Photo {index+1}/{len(chat.photos)}   Arrows browse   {zoom_hint}   F2 back"
         if not chat.photos:
             label = "No photos yet.   F2 back"
         elif not cell:
@@ -705,8 +762,13 @@ def show_photos(stdscr):
                 return
             if key == F3_HOLD:
                 cancel_request()
-            if not chat.photos:
+            if not chat.photos or not cell:
                 continue
+            if key in (curses.KEY_ENTER, 10) and h >= 3:
+                zoom_failed = not zoom_photo(stdscr, chat.photos[index], cell)
+                break
+            if key in PAN_KEYS:
+                zoom_failed = False
             if key in (curses.KEY_LEFT, curses.KEY_UP):
                 index = max(0, index - 1)
                 break
@@ -856,7 +918,7 @@ def get_startup_splash_lines():
         "F1      Capture & analyze image",
         "SYM+F1  Toggle camera viewfinder",
         "SYM+F2  Wi-Fi networks / IP / offline",
-        "SYM+F5  Browse photos (arrows, F2 back)",
+        "SYM+F5  Browse photos, EXE zoom, F2 back",
         "F2      Help / return to chat",
         "F4      SYM for the next key (press, release)",
         "F5      Toggle NUM/ALPHA",
@@ -1241,6 +1303,8 @@ def format_request_status(ch):
     step = ch.step
     if step == "CANCELLING":
         return "[*] Stopping request"
+    if step == "STARTING":
+        return "[*] Preparing GPT"
     if step == "CAPTURING":
         return "[*] Capturing"
     if step == "CAPTURED":
@@ -1351,18 +1415,26 @@ class RequestCancelled(Exception):
     """The user stopped this request; it must not be retried or enter history."""
 
 
+def create_client():
+    # Import on the warmup or request worker, never before the splash screen.
+    try:
+        from openai import OpenAI
+    except ImportError as exc:
+        raise RuntimeError("openai package not installed") from exc
+    return OpenAI(api_key=OPENAI_API_KEY, timeout=REQUEST_TIMEOUT_SEC, max_retries=0)
+
+
 def get_client(ch):
     with ch.session_lock:
         if ch.session is None:
             # The app handles retries, including stop and manual retry.
-            ch.session = OpenAI(api_key=OPENAI_API_KEY,
-                                timeout=REQUEST_TIMEOUT_SEC, max_retries=0)
+            ch.session = create_client()
         return ch.session
 
 
 def warm_client(ch):
     """Resolve the SDK's lazy imports during startup without issuing a request."""
-    if OpenAI is not None and OPENAI_API_KEY:
+    if OPENAI_API_KEY:
         try:
             _ = get_client(ch).responses.create
         except Exception:
@@ -1373,17 +1445,19 @@ def warm_client(ch):
 def _openai_request(ch, is_f1, photo, text):
     if ch.cancel_event.is_set():
         raise RequestCancelled()
-    if OpenAI is None:
-        raise RuntimeError("openai package not installed")
     if not OPENAI_API_KEY:
         raise RuntimeError("No OpenAI key. Set OPENAI_API_KEY in %s" % ENV_FILE)
+    if ch.session is None:
+        ch.step = "STARTING"
     client = get_client(ch)
+    if ch.cancel_event.is_set():
+        raise RequestCancelled()
 
     if is_f1:
         ch.step = "UPLOADING"
-        b64 = base64.b64encode(photo).decode("ascii")
         content = [
-            {"type": "input_image", "image_url": "data:image/jpeg;base64," + b64},
+            {"type": "input_image", "image_url": "data:image/jpeg;base64," +
+             base64.b64encode(photo).decode("ascii")},
         ]
     else:
         content = [{"type": "input_text", "text": text}]
@@ -1698,7 +1772,7 @@ def send_message(text, width, *, best_effort=False):
     chat.awaiting_choice = False
     if chat.history:
         parse_and_add_history(" ", width)
-    parse_and_add_history(f"> {text}", width, force_style=STYLES['user_input'])
+    add_user_message(text, width)
     chat.pending = (False, None, text)
     chat.best_effort = best_effort
     chat.retries = 0

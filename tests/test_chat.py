@@ -36,10 +36,12 @@ class ChatTests(unittest.TestCase):
         self.bad_stream = None
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
+        app.chat.originals = app.photo_history.Originals(self.temp.name)
+        self.addCleanup(app.chat.originals.close)
         self.trace = Path(self.temp.name) / 'status.json'
         self.client = NS(responses=NS(create=self.create_response))
         patches = [
-            patch.object(app, 'OpenAI', return_value=self.client),
+            patch.object(app, 'create_client', return_value=self.client),
             patch.object(app, 'OPENAI_API_KEY', 'offline-test-placeholder'),
             patch.object(app, 'viewfinder_process', None),
             patch.object(app, 'visible_photos', ()),
@@ -127,6 +129,86 @@ M = sqrt(M_y^2 + M_z^2) kN*m""".replace('~', chr(96))
         app.Image.new('RGB', (512, 384), color).save(out, 'JPEG')
         return out.getvalue()
 
+    def test_chat_sides_and_right_edge_for_scrolled_thumbnail(self):
+        scr = Mock()
+        scr.getmaxyx.return_value = (17, 66)
+        message = 'Find the force in the gear and show the method with units.'
+        app.send_message(message, 66)
+        self.pump(66)
+        self.assertEqual(self.calls[0]['input'][0]['content'][0]['text'], message)
+        app.chat.status_index = len(app.chat_history)
+        with patch.object(app.photo_history, 'cell_size', return_value=(6, 13)), \
+                patch.object(app.photo_history, '_emit') as emit:
+            app.add_photo_to_history(self.jpeg())
+            app.draw_screen(scr, 'typing')
+            rows = [a.args for a in scr.addstr.call_args_list]
+            self.assertTrue(rows[0][2].startswith('You: '))
+            for row in (rows[0], rows[1], rows[-2]):
+                self.assertEqual(row[1] + len(row[2]), 66)
+            self.assertTrue(rows[-2][2].startswith('Photo 1'))
+            self.assertEqual(rows[2][1:3], (0, 'GPT: Context or answer'))
+            self.assertEqual(rows[-1][1:3], (57, '> typing'))
+            self.assertEqual(emit.call_args.args[2], 43)
+            photo = app.chat.photos[0]
+            photo.draw((6, 13), 66, 1, skip=3, visible=5)
+            self.assertEqual(emit.call_args.args[2], 43)
+            self.assertEqual(photo.fitted((6, 13), 66, 8).size, (136, 102))
+
+    def test_palette_retains_fine_text_and_gradients(self):
+        image = app.Image.new('RGB', (396, 192), 'white')
+        image.putpixel((0, 0), (0, 0, 0))
+        indexed = app.photo_history.display_palette(image)
+        self.assertEqual(indexed.convert('RGB').getpixel((0, 0)), (0, 0, 0))
+        ramp = app.Image.linear_gradient('L').resize((136, 102)).convert('RGB')
+        indexed = app.photo_history.display_palette(ramp)
+        self.assertGreater(len(indexed.getcolors()), 24)
+        self.assertLessEqual(len(indexed.getcolors()), 128)
+
+    def test_zoom_reads_only_selected_original_on_demand(self):
+        store = app.chat.originals
+        app.chat.status_index = 0
+        jpeg = self.jpeg('red')
+        app.add_photo_to_history(jpeg)
+        app.add_photo_to_history(self.jpeg('blue'))
+        self.assertTrue(store.file.seekable())
+        store.file.seek(0)
+        self.assertEqual(store.file.read(len(jpeg)), jpeg)
+        scr = Mock()
+        scr.getmaxyx.return_value = (17, 66)
+        scr.getch.side_effect = [curses.KEY_LEFT, 10, curses.KEY_RIGHT,
+                                curses.KEY_F2, curses.KEY_F2]
+        with patch.object(app.photo_history, 'cell_size', return_value=(6, 13)), \
+                patch.object(store, 'open_zoom', wraps=store.open_zoom) as opened, \
+                patch.object(app.photo_history, '_emit') as emit:
+            app.show_photos(scr)
+            opened.assert_called_once_with(app.chat.photos[0].location)
+            self.assertEqual(emit.call_count, 5)
+            self.assertIn(b'"1;1;396;192', emit.call_args_list[2].args[0])
+            self.assertIn(b'"1;1;256;192', emit.call_args_list[-1].args[0])
+        self.assertFalse(self.calls)
+        zoom = store.open_zoom(app.chat.photos[0].location)
+        self.assertEqual(zoom.image.size, (512, 384))
+        self.assertGreater(zoom.image.getpixel((256, 192))[0], 245)
+        self.assertEqual(zoom.bounds((6, 13), 66, 15), (58, 96, 454, 288))
+        self.assertEqual(zoom.bounds((6, 13), 66, 15, -1, -1), (0, 0, 396, 192))
+        for _ in range(3):
+            box = zoom.bounds((6, 13), 66, 15, 1, 1)
+        self.assertEqual(box, (116, 192, 512, 384))
+        zoom.close()
+        with self.assertRaises(ValueError):
+            zoom.image.getpixel((0, 0))
+        store.close()
+        self.assertIsNone(store.open_zoom(app.chat.photos[0].location))
+
+    def test_no_disk_space_keeps_chat_and_preview_working(self):
+        app.chat.status_index = 0
+        with patch.object(app.photo_history.tempfile, 'TemporaryFile', side_effect=OSError):
+            app.add_photo_to_history(self.jpeg())
+        self.assertEqual(len(app.chat.photos), 1)
+        self.assertIsNone(app.chat.photos[0].location)
+        self.assertFalse(app.zoom_photo(Mock(), app.chat.photos[0], (6, 13)))
+        self.assertEqual(app.chat.photos[0].image.size, (256, 192))
+
     def test_new_photo_precedes_live_status_and_survives_retry(self):
         jpeg = self.jpeg()
         self.failures = 2
@@ -199,6 +281,7 @@ M = sqrt(M_y^2 + M_z^2) kN*m""".replace('~', chr(96))
     def test_photo_browser_uses_local_history_and_keeps_place(self):
         photos = [Mock(first_row=1), Mock(first_row=30)]
         app.chat.photos = photos
+        app.chat.history.extend([[] for _ in range(46)])
         scr = Mock()
         scr.getmaxyx.return_value = (17, 66)
         scr.getch.side_effect = [curses.KEY_RIGHT, curses.KEY_LEFT, curses.KEY_F2]
@@ -554,8 +637,18 @@ M = sqrt(M_y^2 + M_z^2) kN*m""".replace('~', chr(96))
         self.assertEqual(self.calls, [])
         app.send_message('Hello', 70)
         self.pump()
-        app.OpenAI.assert_called_once()
+        app.create_client.assert_called_once()
         self.assertEqual(len(self.calls), 1)
+
+    def test_cancel_during_sdk_startup_never_starts_upload(self):
+        def start():
+            self.assertEqual(app.format_request_status(app.chat), '[*] Preparing GPT')
+            app.chat.cancel_event.set()
+            return self.client
+        app.create_client.side_effect = start
+        with self.assertRaises(app.RequestCancelled):
+            app._openai_request(app.chat, True, self.jpeg(), '')
+        self.assertFalse(self.calls)
 
     def test_best_effort_is_one_turn_and_keeps_latest_photo_in_context(self):
         self.assertFalse(app.retry_last_photo(70))
