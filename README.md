@@ -2947,3 +2947,11 @@ The healthy live recovery check left the original WPA/DHCP processes running
 and both network configuration fingerprints unchanged. No live Wi-Fi switch,
 reboot, camera capture, or paid API call was used for verification. The saved
 iPhone profile is present, but an actual hotspot handover remains untested.
+
+## 2026-12-15 - GPT-6.2 Sol High and API storage
+
+The calculator now requests `gpt-6.2-sol` with high reasoning effort and
+detailed summaries. Notes, inline JPEGs and text all request API storage
+explicitly. Each successful turn links to the previous response in the
+current session. The local diagnostic file records the storage flag reported
+by the API when available, without copying messages or images into the log.

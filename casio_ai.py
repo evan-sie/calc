@@ -43,7 +43,7 @@ def load_env_file(path=ENV_FILE):
 load_env_file()
 
 OPENAI_API_KEY = os.environ.get("OPENAI_API_KEY", "")
-OPENAI_MODEL_NAME = "gpt-6.1-sol"
+OPENAI_MODEL_NAME = "gpt-6.2-sol"
 OPENAI_REASONING_EFFORT = "high"
 
 # One automatic retry before the deck asks what to do about a failed request.
@@ -1087,6 +1087,7 @@ def write_request_status(ch, counts, started, completed):
         "effort": OPENAI_REASONING_EFFORT,
         "elapsed_seconds": round(time.time() - started, 1),
         "completed": completed is not None,
+        "response_stored": getattr(completed, "store", None),
         "cancel_requested": ch.cancel_event.is_set(),
         "event_counts": counts,
         "summary_received": bool(ch.thought),
@@ -1139,6 +1140,8 @@ def _openai_request(ch, is_f1, path, text):
         # tokens were used; summary formatting is not guaranteed.
         "reasoning": {"effort": OPENAI_REASONING_EFFORT, "summary": "detailed"},
         "input": [{"role": "user", "content": content}],
+        # Explicitly request API storage for notes, inline photos and text.
+        "store": True,
         "stream": True,
         # Re-sent every call: the Responses API does not inherit instructions
         # through previous_response_id.

@@ -4,6 +4,7 @@ import base64
 import collections
 import curses
 import io
+import json
 from pathlib import Path
 import socket
 import sys
@@ -58,7 +59,8 @@ class ChatTests(unittest.TestCase):
         return iter([
             event('response.reasoning_summary_text.delta', delta='**Checking units** prose'),
             event('response.output_text.delta', delta='Context or answer'),
-            event('response.completed', response=NS(id=f'resp_{len(self.calls)}', usage=NS(input_tokens=10))),
+            event('response.completed', response=NS(id=f'resp_{len(self.calls)}', store=kwargs['store'],
+                                                    usage=NS(input_tokens=10))),
         ])
 
     def pump(self):
@@ -98,11 +100,13 @@ class ChatTests(unittest.TestCase):
         self.assertEqual(photo['type'], 'input_image')
         self.assertEqual(base64.b64decode(photo['image_url'].split(',')[1]), b'offline-image-payload')
         for call in self.calls:
-            self.assertEqual(call['model'], 'gpt-6.1-sol')
+            self.assertEqual(call['model'], 'gpt-6.2-sol')
+            self.assertIs(call['store'], True)
             self.assertEqual(call['reasoning'], {'effort': 'high', 'summary': 'detailed'})
             self.assertEqual(call['instructions'], app.F1_PROMPT)
             self.assertTrue(call['stream'])
         self.assertEqual(app.chat.prev_response_id, 'resp_3')
+        self.assertIs(json.loads(self.trace.read_text())['response_stored'], True)
         self.assertIsNotNone(app.chat.last_usage)
         self.assertFalse(any('Checking units' in text for line in app.chat_history for text, _ in line))
 
@@ -205,7 +209,6 @@ class ChatTests(unittest.TestCase):
         self.assertEqual(app.chat.thought, '')
         self.assertEqual(app.chat.thought_label, '')
         self.assertEqual(app.chat.answer, '**FINAL ANSWER** 42')
-        import json
         record = json.loads(self.trace.read_text())
         self.assertFalse(record['summary_received'])
         self.assertNotIn('FINAL ANSWER', self.trace.read_text())

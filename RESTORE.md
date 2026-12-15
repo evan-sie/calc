@@ -68,7 +68,7 @@ A real environment variable of the same name takes precedence over the file.
 If a key is missing, the deck still starts and says so in the chat rather than
 failing silently.
 
-The only backend is `gpt-6.1-sol` at reasoning effort `high`, using the OpenAI
+The only backend is `gpt-6.2-sol` at reasoning effort `high`, using the OpenAI
 Responses API. Install the `openai` Python package; `google-genai` is no longer
 needed. Existing `GEMINI_API_KEY` entries are ignored.
 
@@ -89,8 +89,11 @@ conversation. A program restart starts a fresh conversation, so load the notes
 again. MECH4310 is currently installed; add `MECH3381.md` to this notes repo
 when its course reference is ready to make it appear in the selector.
 
-`previous_response_id` preserves conversation context, but earlier context can
-still be billed as input or cached input on subsequent requests.
+Every request sets `store: true` for OpenAI API storage, including class notes,
+text and inline JPEGs. Project retention settings still apply. Successful turns
+chain via `previous_response_id` until the app restarts. Earlier context can
+still be billed as input or cached input on subsequent requests. The Pi does
+not keep a separate transcript or photo archive.
 
 ## Offline Verification
 
@@ -115,7 +118,8 @@ feed the final answer regardless of whether that answer contains Markdown
 headings. If the provider omits summaries, the status remains `GPT thinking`.
 
 After a request, `/tmp/casio_ai_request_status.json` records event counts,
-whether a summary arrived, and available reasoning-token usage. It is
+whether a summary arrived, the completed response's `store` flag
+(`response_stored`, null when unavailable), and available reasoning-token usage. It is
 overwritten per attempt and contains no prompts, images, keys, answers, or
 summary text. This distinguishes missing provider summaries from display
 problems using a normal request rather than paid diagnostic generations.
