@@ -6,6 +6,7 @@
 #include <signal.h>
 #include <assert.h>
 #include <stdbool.h>
+#include <time.h>
 
 /* Size of the calculator display */
 #define CALC_WIDTH 396
@@ -33,6 +34,9 @@ struct monitor {
     bool needs_update;
     /* Whether the client has itself received any framebuffer yet */
     bool client_has_fb;
+    bool f3_down;
+    bool f3_hold_sent;
+    uint64_t f3_pressed_ms;
 };
 
 /* Application globals */
@@ -172,20 +176,55 @@ static rfbKeySym keycode_to_rfbKeySym(int keycode)
     }
 }
 
-/* Handle incoming messages from the calculator. */
-static void handle_calc_message(struct fxlink_message const *msg)
+static uint64_t monotonic_ms(void)
 {
-    /* Send messages to the first VNC server around */
-    struct monitor *mon = NULL;
-    for(int i = 0; i < MONITOR_COUNT && !mon; i++)
-        mon = app.monitors[i];
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+}
 
+/* Terminal applications only receive key presses. Emit exactly one F3 tap
+   or a synthetic F8 for a hold, even if the USB release arrives late. */
+static int f3_event(struct monitor *mon, int down, uint64_t now)
+{
+    if(down == 1 && !mon->f3_down) {
+        mon->f3_down = true;
+        mon->f3_hold_sent = false;
+        mon->f3_pressed_ms = now;
+    }
+    if(!mon->f3_down)
+        return 0;
+    if(down == 0)
+        mon->f3_down = false;
+    if(mon->f3_hold_sent)
+        return 0;
+    if(now - mon->f3_pressed_ms >= 2000) {
+        mon->f3_hold_sent = true;
+        return XK_F8;
+    }
+    return down == 0 ? XK_F3 : 0;
+}
+
+static void forward_f3(struct monitor *mon, int down)
+{
+    int key = f3_event(mon, down, monotonic_ms());
+    if(key) {
+        SendKeyEvent(mon->client, key, TRUE);
+        SendKeyEvent(mon->client, key, FALSE);
+    }
+}
+
+/* Handle incoming messages from the calculator. */
+static void handle_calc_message(struct monitor *mon, struct fxlink_message const *msg)
+{
     if(fxlink_message_is_apptype(msg, "cgvm", "pressed-keys")) {
         uint8_t *keys = msg->data;
         for(int i = 0; i < msg->size / 2; i++) {
             int code = keycode_to_rfbKeySym(keys[2*i]);
             int down = keys[2*i+1] ? TRUE : FALSE;
-            if(code > 0 && mon)
+            if(code == XK_F3)
+                forward_f3(mon, down ? 1 : 0);
+            else if(code > 0)
                 SendKeyEvent(mon->client, code, down);
         }
     }
@@ -291,6 +330,7 @@ void monitor_update(struct monitor *mon, int mon_id)
         if(!still_here) {
             hlog("cgvm");
             log_("calculator disconnected!\n");
+            mon->f3_down = false;
             mon->calc = NULL;
             mon->calc_unique_id = NULL;
         }
@@ -336,10 +376,12 @@ void monitor_update(struct monitor *mon, int mon_id)
     if(mon->calc) {
         struct fxlink_message *msg = fxlink_device_finish_bulk_IN(mon->calc);
         if(msg) {
-            handle_calc_message(msg);
+            handle_calc_message(mon, msg);
             fxlink_message_free(msg, true);
             fxlink_device_start_bulk_IN(mon->calc);
         }
+        if(mon->f3_down && !mon->f3_hold_sent)
+            forward_f3(mon, -1); /* check the deadline without waiting for release */
     }
 
     /* Send new frames */

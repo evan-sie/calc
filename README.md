@@ -2955,3 +2955,27 @@ detailed summaries. Notes, inline JPEGs and text all request API storage
 explicitly. Each successful turn links to the previous response in the
 current session. The local diagnostic file records the storage flag reported
 by the API when available, without copying messages or images into the log.
+
+## 2026-12-15 - Fast preview capture and F3 photo follow-up
+
+The crash log and an offline reproduction showed that the preview watchdog
+and F1 worker could both close the overlay. The UI now hands shutdown to the
+worker and skips the watchdog during capture. Each preview owns its camera
+and player processes. F1 selects a complete frame before closing the overlay.
+
+The 10 fps preview shows a 256 x 192 copy of the same 2048 x 1536 frame used
+for the photo. Only the selected frame is compressed, in memory, at quality
+80. An old or incomplete frame is never uploaded. Without a preview, F1
+starts the sensor and requests a JPEG directly. Startup loads the SDK's
+Responses code in the background without sending a request.
+
+On the Pi the two final live preview tests took 0.28 and 0.32 seconds from
+the app's F1 handler to a simulated HTTP transport. The request bodies were
+460–465 KB. A cold capture took 2.86 seconds. These timings exclude internet
+transfer and model processing. The tests used no paid API calls.
+
+The USB bridge recognizes an F3 tap on release and sends F8 once for a
+two-second hold. Tap F3 in chat for a one-turn best-effort follow-up about
+the most recent photo in the conversation. The next question automatically
+uses normal instructions. Hold F3 to stop a request or clear the input.
+Rebuild the bridge when restoring the app. See RESTORE.md.

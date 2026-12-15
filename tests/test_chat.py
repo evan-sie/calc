@@ -13,7 +13,7 @@ import threading
 import time
 from types import SimpleNamespace as NS
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import casio_ai as app
@@ -41,7 +41,9 @@ class ChatTests(unittest.TestCase):
         patches = [
             patch.object(app, 'OpenAI', return_value=self.client),
             patch.object(app, 'OPENAI_API_KEY', 'offline-test-placeholder'),
-            patch.object(app, 'check_viewfinder_alive', return_value=False),
+            patch.object(app, 'viewfinder_process', None),
+            patch.object(app, 'viewfinder_checked', False),
+            patch.object(app, 'viewfinder_started', 0.0),
             patch.object(app, 'REQUEST_STATUS_LOG', str(self.trace)),
             patch.object(socket.socket, 'connect', side_effect=AssertionError('Network forbidden in tests')),
         ]
@@ -77,16 +79,9 @@ class ChatTests(unittest.TestCase):
     def test_notes_photo_and_followup_share_history(self):
         app.send_class_context('MECH4310', 'Use velocity VX.', 70)
         self.pump()
-        with tempfile.TemporaryDirectory() as directory:
-            image = Path(directory) / 'photo.jpg'
-            image.write_bytes(b'offline-image-payload')
-
-            def capture(cap):
-                cap.path = str(image)
-
-            with patch.object(app, '_run_capture', side_effect=capture):
-                self.assertTrue(app.start_capture(70))
-                self.pump()
+        with patch.object(app, '_run_capture', side_effect=lambda cap: setattr(cap, 'photo', b'offline-image-payload')):
+            self.assertTrue(app.start_capture(70))
+            self.pump()
         self.assertTrue(app.send_message('Explain the previous answer.', 70))
         self.pump()
         self.assertEqual(len(self.calls), 3)
@@ -295,7 +290,7 @@ class ChatTests(unittest.TestCase):
         def capture(cap):
             entered.set()
             finish.wait(2)
-            cap.path = '/tmp/not-sent.jpg'
+            cap.photo = b'not-sent'
 
         with patch.object(app, '_run_capture', side_effect=capture):
             app.start_capture(70)
@@ -305,6 +300,125 @@ class ChatTests(unittest.TestCase):
             self.pump()
         self.assertEqual(self.calls, [])
         self.assertEqual(app.chat.status, 'idle')
+
+    def test_f1_at_watchdog_deadline_closes_preview_once_and_sends_one_photo(self):
+        stopping, resume = threading.Event(), threading.Event()
+        frame = b'frame at F1'
+        vf = Mock()
+        vf.snapshot.return_value = frame
+        app.viewfinder_process = vf
+        app.chat.prev_response_id = 'notes_context'
+
+        def close():
+            stopping.set()
+            resume.wait(3)
+
+        vf.close.side_effect = close
+        with patch.object(app, '_swaymsg'), patch.object(app.subprocess, 'run') as commands, \
+                patch.object(app, 'encode_photo', return_value=b'jpeg') as encode:
+            self.assertTrue(app.start_capture(70))
+            try:
+                self.assertTrue(stopping.wait(2))
+                vf.snapshot.return_value = b'later frame'
+                self.assertEqual(app.chat.step, 'CAPTURED')
+                app.tick_request(70)
+                self.assertFalse(app.start_capture(70))
+                self.assertFalse(app.start_viewfinder())
+            finally:
+                resume.set()
+            self.pump()
+        vf.close.assert_called_once()
+        commands.assert_not_called()
+        encode.assert_called_once_with(frame)
+        self.assertIsNone(app.viewfinder_process)
+        self.assertEqual(len(self.calls), 1)
+        self.assertEqual(self.calls[0]['previous_response_id'], 'notes_context')
+        self.assertTrue(app.chat.has_photo)
+
+    def test_watchdog_still_closes_a_stalled_viewfinder_when_idle(self):
+        vf = Mock()
+        vf.latest = None
+        app.viewfinder_process = vf
+        with patch.object(app, '_swaymsg'), \
+                patch.object(app.subprocess, 'run', return_value=NS(returncode=0, stdout='{}')):
+            self.assertTrue(app.check_viewfinder_alive(70))
+            self.assertFalse(app.check_viewfinder_alive(70))
+        vf.close.assert_called_once()
+        self.assertTrue(any('no frames' in t for line in app.chat_history for t, _ in line))
+
+    def test_stale_preview_never_sends_old_frame(self):
+        vf = app.Viewfinder.__new__(app.Viewfinder)
+        app.viewfinder_process = vf
+        with patch.object(app, '_swaymsg'), patch.object(vf, 'close') as close:
+            for vf.latest in (None, (time.monotonic() - 1, b'old')):
+                self.assertFalse(app.start_capture(70))
+            close.assert_called_once()
+        self.assertIsNone(app.viewfinder_process)
+        self.assertFalse(app.chat_is_busy())
+        self.assertFalse(self.calls)
+
+    def test_preview_and_capture_keep_same_field_and_color(self):
+        pixels = app.PHOTO_W * app.PHOTO_H
+        frame = b''.join(bytes([level]) * (pixels//4) for level in [50, 100, 150, 200, 100, 145])
+        preview = app.preview_pixels(frame)
+        self.assertEqual(len(preview), len(frame)//app.VF_SCALE**2)
+        self.assertEqual(preview[::len(preview)//6], bytes([50, 100, 150, 200, 100, 145]))
+        with app.Image.open(io.BytesIO(app.encode_photo(frame))) as image:
+            self.assertEqual(image.size, (2048, 1536))
+            color = image.convert('YCbCr').getpixel((100, 500))
+            for channel, expected in zip(color, (100, 100, 145)):
+                self.assertAlmostEqual(channel, expected, delta=4)
+        with self.assertRaises(ValueError):
+            app.encode_photo(frame[:-1])
+
+    def test_cold_camera_does_not_upload_truncated_frame(self):
+        with patch.object(app.subprocess, 'run', return_value=NS(returncode=0, stdout=b'\xff\xd8partial')):
+            app.start_capture(70)
+            self.pump()
+        self.assertFalse(self.calls)
+        self.assertFalse(app.chat.has_photo)
+
+    def test_warmup_reuses_client_without_making_requests(self):
+        app.warm_client(app.chat)
+        self.assertEqual(self.calls, [])
+        app.send_message('Hello', 70)
+        self.pump()
+        app.OpenAI.assert_called_once()
+        self.assertEqual(len(self.calls), 1)
+
+    def test_best_effort_is_one_turn_and_keeps_latest_photo_in_context(self):
+        self.assertFalse(app.retry_last_photo(70))
+        self.assertFalse(self.calls)
+        with patch.object(app, '_run_capture', side_effect=lambda cap: setattr(cap, 'photo', b'jpeg')):
+            app.start_capture(70)
+            self.pump()
+            app.send_message('Explain the units', 70)
+            self.pump()
+            self.assertTrue(app.retry_last_photo(70))
+            self.assertFalse(app.retry_last_photo(70))
+            self.pump()
+            self.assertEqual(self.calls[-1]['previous_response_id'], 'resp_2')
+            self.assertEqual(self.calls[-1]['instructions'], app.BEST_EFFORT_PROMPT)
+            self.assertEqual(self.calls[-1]['input'][0]['content'][0]['type'], 'input_text')
+            app.start_capture(70)
+            self.pump()
+            self.assertEqual(self.calls[-1]['instructions'], app.F1_PROMPT)
+            self.assertEqual(self.calls[-1]['previous_response_id'], 'resp_3')
+        self.assertEqual(len(self.calls), 4)
+
+    def test_best_effort_retry_and_stop_do_not_weaken_future_turns(self):
+        app.chat.has_photo = True
+        app.chat.prev_response_id = 'last_photo'
+        self.failures = 2
+        app.retry_last_photo(70)
+        self.pump()
+        self.assertTrue(app.chat.awaiting_choice)
+        self.assertTrue(all(c['instructions'] == app.BEST_EFFORT_PROMPT for c in self.calls))
+        self.assertTrue(app.handle_retry_choice(curses.KEY_F3, 70))
+        app.send_message('Next', 70)
+        self.pump()
+        self.assertEqual(self.calls[-1]['previous_response_id'], 'last_photo')
+        self.assertEqual(self.calls[-1]['instructions'], app.F1_PROMPT)
 
     def test_stop_wins_race_with_response_completion(self):
         app.chat.prev_response_id = 'previous_good_turn'

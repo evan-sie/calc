@@ -4,7 +4,8 @@ import subprocess
 import re
 import time
 import threading
-import signal
+import io
+import ctypes as ct
 import socket
 import base64
 import json
@@ -59,19 +60,12 @@ REQUEST_TIMEOUT_SEC = 120
 # Per-request counters only: no prompts, images, answers, keys, or summary text.
 REQUEST_STATUS_LOG = "/tmp/casio_ai_request_status.json"
 
-# Longest edge for the uploaded photo. The full 2592x1944 frame is ~950KB,
-# which is painful on a flaky 2.4GHz link. 2048 keeps roughly 240 px/inch on a
-# letter page -- 12pt text lands around 40px tall and subscripts around 20px,
-# which OCR reads comfortably. Resolution matters far more than JPEG quality
-# for small glyphs, so the dimension is deliberately generous and the quality
-# only moderately reduced. Lower these only against a real worksheet.
-UPLOAD_MAX_DIM = 2048
-UPLOAD_QUALITY = 88
-
-# Viewfinder (SYM+F1). Capture stops it -- the camera is exclusive.
-VF_WIDTH, VF_HEIGHT, VF_FPS = 320, 180, 15
+# Keep the full 4:3 field of view for both aiming and reading small text.
+PHOTO_W, PHOTO_H = 2048, 1536
+UPLOAD_QUALITY = 80
+VF_SCALE, VF_FPS = 8, 10
 VF_GEOMETRY = "396x224+0+0"
-VF_CAMERA_RELEASE_SEC = 0.3
+VF_MAX_AGE = 0.35
 # If no mpv surface exists by now the camera never delivered a frame.
 VF_WATCHDOG_SEC = 12
 NOTES_DIR = os.path.expanduser("~/notes")
@@ -150,6 +144,20 @@ methods, variable notation, and formulas. You MUST apply them now:
 This is non-negotiable. Solving correctly but in the wrong notation is a wrong answer.
 </session_context_reminder>
 </system_instruction>"""
+
+BEST_EFFORT_PROMPT = """You are an engineering tutor. For this one response,
+solve the most recent photo in this conversation as far as the evidence permits.
+Re-examine the image even if an earlier response stopped due to low confidence.
+Use the loaded course methods and notation. Separate what is visible from
+assumptions. If a symbol or number has plausible readings, label them and show
+how the answer changes. Where a value is missing, use a variable and give a
+symbolic result or conditional calculation. Never present a guess as a given.
+If the problem cannot be identified, say which information is missing.
+Give concise equations, substitutions and results with units and confidence.
+Use plain ASCII math, no LaTeX. Do not ask follow-up questions."""
+
+BEST_EFFORT_REQUEST = "For this turn only, give a best-effort solution to my most recent photo."
+F3_HOLD = curses.KEY_F8  # USB bridge maps a two-second physical F3 hold to F8.
 
 # Scrolling: 4 lines at a time
 SCROLL_JUMP = 4
@@ -268,7 +276,8 @@ class ChatState:
         self.answer = None
         self.error = None
         self.thread = None
-        self.session = None       # OpenAI client, created on the first request
+        self.session = None       # warmed during startup, reused across requests
+        self.session_lock = threading.Lock()
         self.stream = None
         self.completed_response = None
         self.cancel_event = threading.Event()
@@ -276,8 +285,10 @@ class ChatState:
         self.session_needs_reset = False
         self.request_lock = threading.Lock()
         self.prev_response_id = None   # OpenAI conversation chaining
+        self.has_photo = False
+        self.best_effort = False       # tied to pending, including retries
         self.retries = 0
-        self.pending = None       # (is_f1, path, text) for a retry
+        self.pending = None       # (is_f1, photo, text) for a retry
         self.awaiting_choice = False
         self.status_index = None
         self.last_usage = None    # token usage of the last call, if reported
@@ -306,6 +317,7 @@ input_mode = NUM
 sym_active = False
 
 # Viewfinder overlay state
+viewfinder_stop_lock = threading.Lock()
 viewfinder_process = None
 viewfinder_started = 0.0
 viewfinder_checked = False
@@ -713,7 +725,7 @@ def get_startup_splash_lines():
         "F6      Restart program  (press 2x)",
         "",
         "Enter   Send text message",
-        "F3      Clear input / stop request",
+        "F3      Re-solve photo | hold 2s: stop/clear",
         "Up/Down Scroll chat history",
         "RSSI    [[[G]]-30[[/G]], [[R]]-90[[/R]]] dBm",
         f"IP      {get_wlan_ip()}",
@@ -848,6 +860,7 @@ def send_class_context(class_name, md_content, width):
     parse_and_add_history(f"[*] Loading {class_name}", width,
                           force_style=STYLES['hint'])
     chat.pending = (False, None, build_class_context_message(class_name, md_content))
+    chat.best_effort = False
     chat.retries = 0
     launch_request(chat, width)
     return True
@@ -864,72 +877,166 @@ def _swaymsg(*args):
         pass
 
 
-def stop_viewfinder():
-    """Tear down the viewfinder and wait for /dev/video0 to be released.
-    Returns True if it had been running."""
-    global viewfinder_process
+def preview_pixels(frame):
+    """Subsample each YUV420 plane for the display without converting full RGB."""
+    result = bytearray()
+    offset = 0
+    for width, height in ((PHOTO_W, PHOTO_H), (PHOTO_W//2, PHOTO_H//2),
+                          (PHOTO_W//2, PHOTO_H//2)):
+        end = offset + width * height
+        for row in range(offset, end, width * VF_SCALE):
+            result.extend(frame[row:row + width:VF_SCALE])
+        offset = end
+    return result
 
-    was_running = viewfinder_process is not None
-    if viewfinder_process:
+
+def encode_photo(frame):
+    """Encode just the latched frame. The Pi emits full-range sYCC YUV420."""
+    size = PHOTO_W * PHOTO_H
+    if len(frame) != size * 3 // 2:
+        raise ValueError("incomplete camera frame")
+    # The Pi's TurboJPEG can compress the camera planes directly, avoiding
+    # full-size chroma expansion and RGB conversion. Keep Pillow for restores
+    # without the optional shared library.
+    try:
+        return _encode_yuv420(frame)
+    except (OSError, AttributeError):
+        pass
+    dims = (PHOTO_W, PHOTO_H)
+    y = Image.frombytes("L", dims, frame[:size])
+    def chroma(start):
+        plane = Image.frombytes("L", (PHOTO_W//2, PHOTO_H//2), frame[start:start+size//4])
+        return plane.resize(dims, Image.Resampling.NEAREST)
+    image = Image.merge("YCbCr", (y, chroma(size), chroma(size + size//4)))
+    out = io.BytesIO()
+    image.save(out, "JPEG", quality=UPLOAD_QUALITY, subsampling=2)
+    return out.getvalue()
+
+
+def _encode_yuv420(frame):
+    """libturbojpeg 2.x planar 4:2:0 interface. Width is stride-aligned."""
+    tj = ct.CDLL("libturbojpeg.so.0")
+    tj.tjInitCompress.restype = ct.c_void_p
+    tj.tjCompressFromYUV.argtypes = [
+        ct.c_void_p, ct.c_char_p, ct.c_int, ct.c_int, ct.c_int, ct.c_int,
+        ct.POINTER(ct.c_void_p), ct.POINTER(ct.c_ulong), ct.c_int, ct.c_int]
+    tj.tjFree.argtypes = [ct.c_void_p]
+    tj.tjFree.restype = None
+    tj.tjDestroy.argtypes = [ct.c_void_p]
+    output, length = ct.c_void_p(), ct.c_ulong()
+    handle = tj.tjInitCompress()
+    if not handle:
+        raise OSError("JPEG encoder unavailable")
+    try:
+        # align=1, TJSAMP_420=2. Source is one immutable Y/U/V byte string.
+        if tj.tjCompressFromYUV(handle, frame, PHOTO_W, 1, PHOTO_H, 2,
+                                ct.byref(output), ct.byref(length), UPLOAD_QUALITY, 0):
+            raise OSError("JPEG encode failed")
+        return ct.string_at(output, length.value)
+    finally:
+        if output.value:
+            tj.tjFree(output)
+        tj.tjDestroy(handle)
+
+
+class Viewfinder:
+    """One live camera. Publish only complete immutable frames to the UI."""
+    def __init__(self):
+        self.latest = None
+        self.camera = self.display = None
+        self.closed = threading.Event()
         try:
-            pgid = os.getpgid(viewfinder_process.pid)
-            os.killpg(pgid, signal.SIGTERM)
-            time.sleep(0.15)
-            if viewfinder_process.poll() is None:
-                os.killpg(pgid, signal.SIGKILL)
-        except (ProcessLookupError, OSError):
+            self.camera = subprocess.Popen([
+                "rpicam-vid", "-n", "-t", "0", "--width", str(PHOTO_W),
+                "--height", str(PHOTO_H), "--framerate", str(VF_FPS),
+                "--buffer-count", "3", "--exposure", "sport", "--codec", "yuv420",
+                "--flush", "-o", "-"], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+            self.display = subprocess.Popen([
+                "mpv", "--no-terminal", "--vo=wlshm", "--profile=low-latency",
+                "--demuxer=rawvideo", "--demuxer-rawvideo-mp-format=yuv420p",
+                f"--demuxer-rawvideo-w={PHOTO_W//VF_SCALE}",
+                f"--demuxer-rawvideo-h={PHOTO_H//VF_SCALE}",
+                f"--demuxer-rawvideo-fps={VF_FPS}", "--cache=no", "--untimed",
+                "--demuxer-thread=no", "--no-audio",
+                "--title=viewfinder", f"--geometry={VF_GEOMETRY}", "--no-border", "-"],
+                stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            self.reader = threading.Thread(target=self._read_frames, daemon=True)
+            self.reader.start()
+        except (OSError, RuntimeError, subprocess.SubprocessError):
+            self.close()
+            raise
+
+    def _read_frames(self):
+        size = PHOTO_W * PHOTO_H * 3 // 2
+        try:
+            while not self.closed.is_set():
+                frame = self.camera.stdout.read(size)
+                if len(frame) != size or self.closed.is_set():
+                    break
+                self.latest = (time.monotonic(), frame)
+                self.display.stdin.write(preview_pixels(frame))
+                self.display.stdin.flush()
+        except (OSError, ValueError):
             pass
-        viewfinder_process = None
+        finally:
+            self.latest = None
 
-    # Always sweep for orphans -- a half-dead rpicam-vid keeps the camera.
-    for pattern in ("rpicam-vid", "mpv.*viewfinder"):
+    def snapshot(self):
+        latest = self.latest
+        if latest and 0 <= time.monotonic() - latest[0] <= VF_MAX_AGE:
+            return latest[1]
+        return None
+
+    def close(self):
+        self.closed.set()
+        children = [child for child in (self.display, self.camera) if child is not None]
+        for child in children:
+            if child.poll() is None:
+                child.terminate()
+        for child in children:
+            try:
+                child.wait(timeout=0.4)
+            except subprocess.TimeoutExpired:
+                child.kill()
+                child.wait(timeout=1)
+        if getattr(self, 'reader', None) and self.reader.ident is not None:
+            self.reader.join(timeout=1)
+        self.latest = None
+        for child in children:
+            for pipe in (child.stdin, child.stdout):
+                if pipe:
+                    pipe.close()
+
+
+def stop_viewfinder():
+    """Detach before closing so another UI tick cannot stop the same preview."""
+    global viewfinder_process
+    with viewfinder_stop_lock:
+        process = viewfinder_process
+        viewfinder_process = None
+        if process is None:
+            return False
         try:
-            subprocess.run(["pkill", "-9", "-f", pattern],
-                           capture_output=True, text=True, timeout=2)
+            process.close()
         except (OSError, subprocess.SubprocessError):
             pass
-
-    if was_running:
-        # Sway draws fullscreen windows above floating ones, so the terminal
-        # is un-fullscreened while the overlay is up. Put it back.
-        _swaymsg('[app_id="foot"]', "fullscreen", "enable")
-        time.sleep(VF_CAMERA_RELEASE_SEC)
-
-    return was_running
+        finally:
+            _swaymsg('[app_id="foot"]', "fullscreen", "enable")
+        return True
 
 
 def start_viewfinder():
-    """Launch the rpicam-vid -> mpv overlay. Returns True on launch.
-
-    OV5647 is fixed-focus at 7in with no AF motor, so there is no autofocus
-    or lens-position handling here."""
     global viewfinder_process, viewfinder_started, viewfinder_checked
-
-    if viewfinder_process is not None:
+    if viewfinder_process is not None or pending_capture.thread is not None:
         return False
-
-    cmd = (
-        f"rpicam-vid -t 0 --width {VF_WIDTH} --height {VF_HEIGHT} "
-        f"--codec mjpeg --framerate {VF_FPS} -n -o - | "
-        "mpv --no-terminal --vo=wlshm --profile=low-latency "
-        "--demuxer=lavf --demuxer-lavf-format=mjpeg --untimed "
-        f"--title=viewfinder --geometry={VF_GEOMETRY} --no-border -"
-    )
-
-    # Drop fullscreen first, or the floating overlay renders behind the term.
     _swaymsg('[app_id="foot"]', "fullscreen", "disable")
-
     try:
-        viewfinder_process = subprocess.Popen(
-            cmd, shell=True, stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL, preexec_fn=os.setsid)
-        viewfinder_started = time.time()
+        viewfinder_process = Viewfinder()
+        viewfinder_started = time.monotonic()
         viewfinder_checked = False
-    except (OSError, subprocess.SubprocessError):
-        viewfinder_process = None
+    except (OSError, RuntimeError, subprocess.SubprocessError):
         _swaymsg('[app_id="foot"]', "fullscreen", "enable")
         return False
-
     return True
 
 
@@ -938,9 +1045,20 @@ def check_viewfinder_alive(width):
     RAM climbing, nothing on screen, no error anywhere. Catch that and say so."""
     global viewfinder_checked
 
-    if viewfinder_process is None or viewfinder_checked:
+    # F1 owns shutdown from the moment it schedules capture. A disappearing
+    # overlay is expected during this handoff, even before the worker runs.
+    if pending_capture.thread is not None or viewfinder_process is None:
         return False
-    if time.time() - viewfinder_started < VF_WATCHDOG_SEC:
+    latest = viewfinder_process.latest
+    if (not viewfinder_process.reader.is_alive() or (viewfinder_checked and not latest)
+            or (latest and time.monotonic() - latest[0] > 3)):
+        stop_viewfinder()
+        parse_and_add_history("[!] Preview stopped. SYM+F1 to reopen.", width,
+                              force_style=STYLES['diag_warn'])
+        return True
+    if viewfinder_checked:
+        return False
+    if time.monotonic() - viewfinder_started < VF_WATCHDOG_SEC:
         return False
 
     viewfinder_checked = True
@@ -963,7 +1081,7 @@ def check_viewfinder_alive(width):
     except (OSError, subprocess.SubprocessError, ValueError):
         return False
 
-    if visible:
+    if visible and viewfinder_process.latest is not None:
         return False
 
     stop_viewfinder()
@@ -974,7 +1092,7 @@ def check_viewfinder_alive(width):
 
 def toggle_viewfinder(width):
     """SYM+F1 handler. The same key closes it; so does an F1 capture."""
-    if viewfinder_process is None and pending_capture.thread is not None:
+    if pending_capture.thread is not None:
         parse_and_add_history("[!] Busy capturing", width,
                               force_style=STYLES['diag_warn'])
         return
@@ -997,10 +1115,10 @@ def format_request_status(ch):
         return "[*] Stopping request"
     if step == "CAPTURING":
         return "[*] Capturing"
+    if step == "CAPTURED":
+        return "[*] Captured"
     if step == "UPLOADING":
-        return "[*] Uploading"
-    if step == "UPLOADED":
-        return "[*] Uploaded"
+        return "[*] Captured - uploading"
     if step == "WAITING":
         elapsed = max(0.0, time.time() - ch.wait_start)
         if elapsed < 60.0:
@@ -1105,34 +1223,48 @@ class RequestCancelled(Exception):
     """The user stopped this request; it must not be retried or enter history."""
 
 
-def _openai_request(ch, is_f1, path, text):
+def get_client(ch):
+    with ch.session_lock:
+        if ch.session is None:
+            # The app handles retries, including stop and manual retry.
+            ch.session = OpenAI(api_key=OPENAI_API_KEY,
+                                timeout=REQUEST_TIMEOUT_SEC, max_retries=0)
+        return ch.session
+
+
+def warm_client(ch):
+    """Resolve the SDK's lazy imports during startup without issuing a request."""
+    if OpenAI is not None and OPENAI_API_KEY:
+        try:
+            _ = get_client(ch).responses.create
+        except Exception:
+            # Normal request handling reports SDK/configuration errors.
+            pass
+
+
+def _openai_request(ch, is_f1, photo, text):
     if ch.cancel_event.is_set():
         raise RequestCancelled()
     if OpenAI is None:
         raise RuntimeError("openai package not installed")
     if not OPENAI_API_KEY:
         raise RuntimeError("No OpenAI key. Set OPENAI_API_KEY in %s" % ENV_FILE)
-    if ch.session is None:
-        # max_retries=0: the deck does its own retry and tells you about it.
-        ch.session = OpenAI(api_key=OPENAI_API_KEY,
-                            timeout=REQUEST_TIMEOUT_SEC, max_retries=0)
+    client = get_client(ch)
 
     if is_f1:
         ch.step = "UPLOADING"
-        with open(path, "rb") as fh:
-            b64 = base64.b64encode(fh.read()).decode("ascii")
+        b64 = base64.b64encode(photo).decode("ascii")
         content = [
             {"type": "input_image", "image_url": "data:image/jpeg;base64," + b64},
         ]
-        ch.step = "UPLOADED"
-        time.sleep(0.5)
     else:
         content = [{"type": "input_text", "text": text}]
 
     if ch.cancel_event.is_set():
         raise RequestCancelled()
     ch.wait_start = time.time()
-    ch.step = "WAITING"
+    if not is_f1:
+        ch.step = "WAITING"
     kwargs = {
         "model": OPENAI_MODEL_NAME,
         # Request the provider's reasoning summaries explicitly. They are
@@ -1145,7 +1277,7 @@ def _openai_request(ch, is_f1, path, text):
         "stream": True,
         # Re-sent every call: the Responses API does not inherit instructions
         # through previous_response_id.
-        "instructions": F1_PROMPT,
+        "instructions": BEST_EFFORT_PROMPT if ch.best_effort else F1_PROMPT,
     }
     # Chain turns server-side so the photo is not re-uploaded every message.
     if ch.prev_response_id:
@@ -1157,8 +1289,9 @@ def _openai_request(ch, is_f1, path, text):
     started = time.time()
     stream = None
     try:
-        stream = ch.session.responses.create(**kwargs)
+        stream = client.responses.create(**kwargs)
         ch.stream = stream
+        ch.step = "WAITING"
         if ch.cancel_event.is_set():
             raise RequestCancelled()
         for event in stream:
@@ -1209,9 +1342,9 @@ def _short_error(e):
 
 def _run_request(ch):
     """Worker body. Never touches curses -- only conversation state."""
-    is_f1, path, text = ch.pending
+    is_f1, photo, text = ch.pending
     try:
-        answer = _openai_request(ch, is_f1, path, text)
+        answer = _openai_request(ch, is_f1, photo, text)
     except Exception as e:
         with ch.request_lock:
             if ch.cancel_event.is_set():
@@ -1227,6 +1360,8 @@ def _run_request(ch):
                 ch.status = "cancelled"
             else:
                 ch.prev_response_id = ch.completed_response.id
+                if is_f1:
+                    ch.has_photo = True
                 ch.last_usage = getattr(ch.completed_response, "usage", None)
                 ch.answer = answer
                 ch.status = "done"
@@ -1309,7 +1444,8 @@ def launch_request(ch, width):
     ch.awaiting_choice = False
     ch.status_index = len(ch.history)
     ch.live_len = 0
-    replace_live_block(ch, [[("[*] ...", STYLES['status_text'])]])
+    ch.wait_start = time.time()
+    replace_live_block(ch, render_live_block(ch, width))
     ch.thread = threading.Thread(target=_run_request, args=(ch,), daemon=True)
     ch.thread.start()
 
@@ -1319,7 +1455,8 @@ class PendingCapture:
 
     def __init__(self):
         self.thread = None
-        self.path = None
+        self.frame = None
+        self.photo = None
         self.error = None
 
 
@@ -1333,56 +1470,35 @@ def chat_is_busy():
             or pending_capture.thread is not None)
 
 
-def prepare_upload(path):
-    """Shrink the frame before it goes over the air.
-
-    The full 2592x1944 capture is ~950KB, which on a weak hotspot is the
-    difference between a request that completes and one that stalls. Falls back
-    to the original if PIL cannot do it."""
-    try:
-        out = "/tmp/capture_upload.jpg"
-        with Image.open(path) as im:
-            im = im.convert("RGB")
-            # thumbnail() only ever shrinks, so a small frame is left alone.
-            im.thumbnail((UPLOAD_MAX_DIM, UPLOAD_MAX_DIM), Image.LANCZOS)
-            im.save(out, "JPEG", quality=UPLOAD_QUALITY, optimize=True)
-        # If it did not actually get smaller, send the original untouched.
-        if os.path.getsize(out) >= os.path.getsize(path):
-            return path
-        return out
-    except Exception:
-        return path
-
-
 def _run_capture(cap):
-    """Worker body: release the camera, shoot, shrink. Never touches curses."""
+    """Release the preview and encode the pinned frame, or start a cold still."""
     global force_redraw
-
-    if stop_viewfinder():
-        force_redraw = True
-
-    path = "/tmp/capture.jpg"
-    cmd = ["rpicam-still", "-o", path, "-t", "100",
-           "--width", "2592", "--height", "1944",
-           "--exposure", "sport", "-q", "95", "-n", "--immediate"]
     try:
-        result = subprocess.run(cmd, capture_output=True, text=True,
-                                timeout=CAPTURE_TIMEOUT_SEC)
+        if stop_viewfinder():
+            force_redraw = True
+        if chat.cancel_event.is_set():
+            return
+        if cap.frame is not None:
+            cap.photo = encode_photo(cap.frame)
+        else:
+            # Ask the camera for the upload size directly. No file round-trip,
+            # second resize, thumbnail or artificial delay before sending.
+            result = subprocess.run([
+                "rpicam-still", "-o", "-", "--width", str(PHOTO_W),
+                "--height", str(PHOTO_H), "--exposure", "sport", "-q", str(UPLOAD_QUALITY),
+                "--buffer-count", "2", "--thumb", "none", "-n", "--immediate"],
+                capture_output=True, timeout=CAPTURE_TIMEOUT_SEC)
+            if (result.returncode or not result.stdout.startswith(b"\xff\xd8")
+                    or not result.stdout.endswith(b"\xff\xd9")):
+                cap.error = "still capture failed"
+                return
+            cap.photo = result.stdout
     except subprocess.TimeoutExpired:
-        # A wedged OV5647 never returns; abandoning it keeps the deck usable.
-        subprocess.run(["pkill", "-x", "rpicam-still"], capture_output=True)
-        cap.error = "camera timeout (%ds)" % CAPTURE_TIMEOUT_SEC
-        return
-    except OSError as e:
-        cap.error = str(e)[:40]
-        return
-
-    if result.returncode != 0 or not os.path.exists(path):
-        tail = (result.stderr or "").strip().split("\n")[-1][:40]
-        cap.error = tail or "unknown"
-        return
-
-    cap.path = prepare_upload(path)
+        cap.error = "camera timeout"
+    except (OSError, ValueError, MemoryError, subprocess.SubprocessError) as exc:
+        cap.error = str(exc)[:48] or "encoding failed"
+    finally:
+        cap.frame = None
 
 
 def start_capture(width):
@@ -1391,17 +1507,29 @@ def start_capture(width):
         return False
     cap = pending_capture
     cap.error = None
-    cap.path = None
+    cap.photo = None
+    preview = viewfinder_process
+    cap.frame = preview.snapshot() if preview is not None else None
+    if preview is not None and cap.frame is None:
+        if preview.latest is not None:
+            # A frozen overlay would cover the warning. Close it and avoid
+            # silently substituting a later exposure after the user moves.
+            stop_viewfinder()
+            message = "[!] Stale preview. Reopen with SYM+F1."
+        else:
+            message = "[*] Camera starting. Press F1 when preview appears."
+        parse_and_add_history(message, width, force_style=STYLES['diag_warn'])
+        return False
     chat.cancel_event.clear()
     chat.awaiting_choice = False
     if chat.history:
         parse_and_add_history(" ", width)
     chat.status = "working"
-    chat.step = "CAPTURING"
+    chat.step = "CAPTURED" if cap.frame is not None else "CAPTURING"
     chat.thread = None  # The API worker starts after the frame is ready.
     chat.status_index = len(chat.history)
     chat.live_len = 0
-    replace_live_block(chat, [[("[*] Capturing", STYLES['status_text'])]])
+    replace_live_block(chat, render_live_block(chat, width))
     cap.thread = threading.Thread(target=_run_capture, args=(cap,), daemon=True)
     cap.thread.start()
     return True
@@ -1420,17 +1548,19 @@ def tick_capture(width):
     if chat.cancel_event.is_set():
         parse_and_add_history("[*] Capture stopped; photo not sent.", width,
                               force_style=STYLES['hint'])
-    elif cap.error:
-        parse_and_add_history(f"Cam Fail: {cap.error}", width,
+    elif cap.error or not cap.photo:
+        parse_and_add_history(f"Cam Fail: {cap.error or 'no photo'}", width,
                               force_style=STYLES['diag_crit'])
     else:
-        chat.pending = (True, cap.path, "")
+        chat.pending = (True, cap.photo, "")
+        chat.best_effort = False
         chat.retries = 0
         launch_request(chat, width)
+    cap.photo = None
     return True
 
 
-def send_message(text, width):
+def send_message(text, width, *, best_effort=False):
     """Append a follow-up to the existing GPT conversation."""
     if chat_is_busy():
         return False
@@ -1439,9 +1569,21 @@ def send_message(text, width):
         parse_and_add_history(" ", width)
     parse_and_add_history(f"> {text}", width, force_style=STYLES['user_input'])
     chat.pending = (False, None, text)
+    chat.best_effort = best_effort
     chat.retries = 0
     launch_request(chat, width)
     return True
+
+
+def retry_last_photo(width):
+    """Use the existing response chain, never a stale camera file."""
+    if chat_is_busy() or chat.awaiting_choice:
+        return False
+    if not chat.has_photo or not chat.prev_response_id:
+        parse_and_add_history("[*] No photo in this chat yet. Press F1 first.", width,
+                              force_style=STYLES['hint'])
+        return False
+    return send_message(BEST_EFFORT_REQUEST, width, best_effort=True)
 
 
 def tick_request(width):
@@ -1520,10 +1662,13 @@ def handle_retry_choice(key, width):
 
 
 def refresh_model_header():
-    """Refresh GPT's health in the single toolbar row."""
+    """Refresh GPT health without querying Wi-Fi on the key handling path."""
+    style = 'diag_crit' if chat.awaiting_choice or chat.status == "error" else (
+        'diag_warn' if chat.status == "working" else 'diag_ok')
     with redraw_lock:
         if header_lines:
-            header_lines[0] = get_diagnostics_styled()
+            header_lines[0] = [(text, STYLES[style] | curses.A_BOLD if text == "GPT" else attr)
+                               for text, attr in header_lines[0]]
 
 
 wifi = WifiController()
@@ -1531,7 +1676,8 @@ wifi = WifiController()
 
 def show_network_menu(stdscr):
     """Leave instantly even during a scan, switch, or DHCP timeout."""
-    stop_viewfinder()
+    if pending_capture.thread is None:
+        stop_viewfinder()
     wifi.start()
     selected = 0
     stdscr.timeout(50)
@@ -1556,7 +1702,7 @@ def show_network_menu(stdscr):
             lines.append('(none loaded; F1 retries Wi-Fi control)')
         lines += ['', data['message'] + (' [working]' if data['busy'] else ''),
                   'iPhone: Compatibility + Allow Others to Join',
-                  'F1 reconnect | F5 scan | Up/Down select', 'F2 back / continue offline | F3 stop GPT']
+                  'F1 reconnect | F5 scan | Up/Down select', 'F2 back / continue offline | Hold F3 2s: stop GPT']
         stdscr.erase()
         for y, line in enumerate(lines[:h]):
             try:
@@ -1578,7 +1724,7 @@ def show_network_menu(stdscr):
             wifi.start('reconnect')
         elif key == curses.KEY_F5:
             wifi.start('scan')
-        elif key == curses.KEY_F3:
+        elif key == F3_HOLD:
             cancel_request()
         # A modal menu must still collect finished/canceled model requests.
         tick_request(w)
@@ -1663,6 +1809,7 @@ def main(stdscr):
 
     initialize_theme(stdscr)
     stdscr.keypad(True)
+    threading.Thread(target=warm_client, args=(chat,), daemon=True).start()
     # No network wait: the UI must boot and accept keys with Wi-Fi absent.
     wifi.start()
 
@@ -1760,8 +1907,9 @@ def main(stdscr):
             else:
                 continue
 
-        # F3 stops an active request; when idle it still clears typed input.
-        if key == curses.KEY_F3 and cancel_request():
+        if key == F3_HOLD:
+            if not cancel_request():
+                current_input = ""
             sym_active = False
             refresh_model_header()
             force_redraw = True
@@ -1775,10 +1923,16 @@ def main(stdscr):
             force_redraw = True
             continue
 
+        if key == curses.KEY_F3:
+            sym_active = False
+            retry_last_photo(width)
+            scroll_offset = max(0, len(chat_history) - (height - len(header_lines) - 1))
+            continue
+
         # SYM+F1 keeps its viewfinder binding. The old model-switching and
         # comparison shortcuts have no action in the single-model interface.
         if sym_active and key in (curses.KEY_F1, curses.KEY_F2,
-                                  curses.KEY_F3, curses.KEY_F5):
+                                  curses.KEY_F5):
             sym_active = False
             if key == curses.KEY_F1:
                 toggle_viewfinder(width)
@@ -1794,7 +1948,7 @@ def main(stdscr):
             scroll_offset += SCROLL_JUMP
         elif key == curses.KEY_BACKSPACE or key == 127:
             current_input = current_input[:-1]
-        elif key == 27 or key == curses.KEY_F3:  # Esc (kept for SSH convenience; calculator has no Esc)
+        elif key == 27:  # Esc for SSH
             current_input = ""
             sym_active = False
 
@@ -1837,7 +1991,9 @@ def main(stdscr):
                 scroll_offset = max(0, len(chat_history) - chat_area_height)
                 continue
             if is_f1_press:
-                start_capture(width)
+                if not start_capture(width):
+                    scroll_offset = max(0, len(chat_history) - (height - len(header_lines) - 1))
+                    continue
             else:
                 send_message(current_input, width)
             refresh_model_header()

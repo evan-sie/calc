@@ -40,6 +40,8 @@ install -m 644 config/wayvnc/config /root/.config/wayvnc/config
 
 mkdir -p /root/cg-virtual-monitor
 cp -a cg-virtual-monitor/vnc-client /root/cg-virtual-monitor/
+cmake -S /root/cg-virtual-monitor/vnc-client -B /root/cg-virtual-monitor/vnc-client/build
+cmake --build /root/cg-virtual-monitor/vnc-client/build -j2
 
 install -m 644 systemd/cyberdeck.service /etc/systemd/system/cyberdeck.service
 install -m 644 systemd/wifi-ensure.service /etc/systemd/system/wifi-ensure.service
@@ -86,8 +88,7 @@ Without it the class selector has nothing to list.
 Select a class at startup, then press Enter to load its notes into the GPT
 conversation (or F2 to skip). Photos and text follow-ups continue that same
 conversation. A program restart starts a fresh conversation, so load the notes
-again. MECH4310 is currently installed; add `MECH3381.md` to this notes repo
-when its course reference is ready to make it appear in the selector.
+again. Restore any local-only course files such as `MECH3381.md` separately.
 
 Every request sets `store: true` for OpenAI API storage, including class notes,
 text and inline JPEGs. Project retention settings still apply. Successful turns
@@ -106,10 +107,22 @@ python3 -m unittest discover -s tests -v
 The tests simulate OpenAI responses and block network connections. They do not
 capture photos, load real course notes into a model, or spend API credits.
 
-## Request Status and Stop
+## Camera and requests
 
-F3 stops an active request, retaining earlier conversation history. When idle,
-F3 clears input. While stopping, the UI remains responsive but waits for the
+Press F4 then F1 to open the live preview. Once it appears, F1 selects the
+latest complete frame, closes the preview and sends a JPEG. The preview is
+256 x 192 at 10 fps and the upload is 2048 x 1536. A frame older than 350 ms
+is rejected. F1 without the preview starts the camera from cold. Install
+`libturbojpeg0` for fast direct JPEG encoding. Pillow is the fallback.
+
+Tap F3 in chat to attempt the last successful photo again with labeled
+assumptions and conditional results. This sends a text follow-up using the
+current conversation. The next normal question uses the strict prompt again.
+F3 still dismisses a failed request or changes pages in help.
+
+Hold F3 for two seconds to stop an active request or clear input when idle.
+The Pi USB bridge emits F8 for this hold and F3 for a tap on release, so the
+bridge must be rebuilt along with app updates. While stopping, the UI waits for the
 old worker/connection to finish before accepting another request. Processing
 already performed by the provider may still be billed.
 
