@@ -7,6 +7,7 @@ runtime files into place.
 ## Important Files
 
 - `casio_ai.py` -> `/root/casio_ai.py`
+- `photo_history.py` -> `/root/photo_history.py`
 - `wifi_manager.py` -> `/root/wifi_manager.py`
 - `run_ai.sh` -> `/root/run_ai.sh`
 - `setup_calc.sh` -> `/root/setup_calc.sh`
@@ -27,6 +28,7 @@ Run these commands from the cloned repo on the Raspberry Pi:
 
 ```bash
 install -m 755 casio_ai.py /root/casio_ai.py
+install -m 644 photo_history.py /root/photo_history.py
 install -m 644 wifi_manager.py /root/wifi_manager.py
 install -m 755 run_ai.sh /root/run_ai.sh
 install -m 755 setup_calc.sh /root/setup_calc.sh
@@ -112,8 +114,16 @@ capture photos, load real course notes into a model, or spend API credits.
 Press F4 then F1 to open the live preview. Once it appears, F1 selects the
 latest complete frame, closes the preview and sends a JPEG. The preview is
 256 x 192 at 10 fps and the upload is 2048 x 1536. A frame older than 350 ms
-is rejected. F1 without the preview starts the camera from cold. Install
+is rejected. F1 without the preview starts the camera from cold. Both paths
+use sport exposure and 1.1 contrast. Direct F1 skips software colour denoise
+to shorten processing. The sensor is off between shots. Install
 `libturbojpeg0` for fast direct JPEG encoding. Pillow is the fallback.
+
+Use foot with SIXEL enabled (the default). Each photo appears above its
+upload status. Left jumps to an earlier photo and Right to the latest chat
+line. Press F4 then F5 to browse larger previews, arrows to navigate and F2
+to return. Previews live in RAM for this session only. A stopped or failed
+upload remains visible but does not advance the model conversation.
 
 Tap F3 in chat to attempt the last successful photo again with labeled
 assumptions and conditional results. This sends a text follow-up using the

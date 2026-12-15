@@ -42,6 +42,8 @@ class ChatTests(unittest.TestCase):
             patch.object(app, 'OpenAI', return_value=self.client),
             patch.object(app, 'OPENAI_API_KEY', 'offline-test-placeholder'),
             patch.object(app, 'viewfinder_process', None),
+            patch.object(app, 'visible_photos', ()),
+            patch.object(app, 'scroll_offset', 0),
             patch.object(app, 'viewfinder_checked', False),
             patch.object(app, 'viewfinder_started', 0.0),
             patch.object(app, 'REQUEST_STATUS_LOG', str(self.trace)),
@@ -65,16 +67,185 @@ class ChatTests(unittest.TestCase):
                                                     usage=NS(input_tokens=10))),
         ])
 
-    def pump(self):
+    def pump(self, width=70):
         deadline = time.monotonic() + 3
         while time.monotonic() < deadline:
             worker = app.chat.thread or app.pending_capture.thread
             if worker:
                 worker.join(0.02)
-            app.tick_request(70)
+            app.tick_request(width)
             if app.chat.status == 'idle' or app.chat.awaiting_choice:
                 return
         self.fail('worker did not finish')
+
+    def test_display_rules_for_both_modes_and_screenshot(self):
+        for prompt in (app.F1_PROMPT, app.BEST_EFFORT_PROMPT):
+            self.assertIn(app.DISPLAY_RULES, prompt)
+            self.assertNotIn('**', prompt)
+        raw = """### Gear loads
+Let ~r_A~ and ~r_B~ be the pitch radii and **bending moment components due to the y and z forces** follow.
+~~~text
+sigma_a = 32 K_f M / (pi d^3)                 MPa
+S_e' = 0.5 S_ut
+~~~
+| Section | From y forces | From z forces |
+|---|---:|---:|
+| Gear A center | ~0.932 + 0.551 rho~ | ~-2.560 + 1.181 rho~ |
+| Gear B center | ~0.430 + 1.033 rho~ | ~-1.181 + 2.215 rho~ |
+M = sqrt(M_y^2 + M_z^2) kN*m""".replace('~', chr(96))
+        self.bad_stream = [
+            event('response.output_text.delta', delta=raw),
+            event('response.completed', response=NS(id='resp_answer', usage=None))]
+        app.send_message('Question', 66)
+        self.pump(66)
+        self.assertEqual(app.chat.answer, raw)
+        rows = [''.join(t for t, _ in line) for line in app.chat_history]
+        self.assertTrue(all(len(row) <= 64 for row in rows))
+        text = '\n'.join(rows)
+        for marker in (chr(96), '###', '**', '|', '   ', '~~~'):
+            self.assertNotIn(marker, text)
+        self.assertIn("S_e' = 0.5 S_ut", rows)
+        self.assertIn("sigma_a = 32 K_f M / (pi d^3) MPa", rows)
+        self.assertIn("Section: Gear A center\nFrom y forces: 0.932 + 0.551 rho\nFrom z forces: -2.560 + 1.181 rho", text)
+        self.assertIn("Section: Gear B center\nFrom y forces: 0.430 + 1.033 rho\nFrom z forces: -1.181 + 2.215 rho", text)
+        self.assertIn('M = sqrt(M_y^2 + M_z^2) kN*m', rows)
+
+    def test_table_variants_preserve_math(self):
+        math = "It's |M_y| + |M_z|, kN*m, a*b*c, x**2 + y**2, S_e'"
+        self.assertEqual(list(app.answer_lines(math)), [math])
+        self.assertEqual(list(app.answer_lines("σ_m ≤ 10 × ρ − S_e′")), ["sigma_m <= 10 * rho - S_e'"])
+        for table in ('Part | M\n--- | ---\nA | -1', '| Part | M |\n| A | -1 |'):
+            self.assertEqual(list(app.answer_lines(table)), ['Part: A', 'M: -1'])
+        table = '| Part | M |\n|---|---|\n| A | |F| |\n|x| = 5'
+        self.assertEqual(list(app.answer_lines(table)), ['Part: A', 'M: |F|', '|x| = 5'])
+        app.STYLES.update(bold=1, bold_number=2)
+        app.add_answer_to_history('[FINAL ANSWER]\nF = 49 N', 66)
+        self.assertIn(('49', 2), app.chat_history[-1])
+
+    def jpeg(self, color='red'):
+        out = io.BytesIO()
+        app.Image.new('RGB', (512, 384), color).save(out, 'JPEG')
+        return out.getvalue()
+
+    def test_new_photo_precedes_live_status_and_survives_retry(self):
+        jpeg = self.jpeg()
+        self.failures = 2
+        with patch.object(app.photo_history, 'cell_size', return_value=(6, 13)), \
+                patch.object(app, '_run_capture', side_effect=lambda c: setattr(c, 'photo', jpeg)):
+            app.start_capture(66)
+            app.pending_capture.thread.join(1)
+            app.tick_capture(66)
+            self.assertEqual(len(app.chat.photos), 1)
+            self.assertEqual(app.chat.status_index, 1 + app.photo_history.THUMB_ROWS)
+            self.assertTrue(app.chat_history[0][0][0].startswith('Photo 1'))
+            self.pump()
+            self.assertTrue(app.chat.awaiting_choice)
+            self.assertEqual(len(app.chat.photos), 1)
+            self.assertTrue(app.handle_retry_choice(10, 66))
+            self.pump()
+            self.assertIsNone(app.chat.pending)
+            self.assertEqual(len(app.chat.photos), 1)
+            app.retry_last_photo(66)
+            self.pump()
+            self.assertEqual(len(app.chat.photos), 1)
+            app.start_capture(66)
+            self.pump()
+            self.assertEqual(len(app.chat.photos), 2)
+            self.assertTrue(app.chat.photos[1].first_row > app.chat.photos[0].first_row)
+            self.assertEqual(app.chat.photos[0].image.size, (256, 192))
+            self.assertEqual(base64.b64decode(self.calls[0]['input'][0]['content'][0]['image_url'].split(',')[1]), jpeg)
+
+    def test_cancel_after_capture_keeps_thumbnail_but_not_in_model_history(self):
+        jpeg = self.jpeg()
+        def stop(ch, *args):
+            ch.cancel_event.set()
+            raise app.RequestCancelled()
+        with patch.object(app, '_openai_request', side_effect=stop), \
+                patch.object(app, '_run_capture', side_effect=lambda c: setattr(c, 'photo', jpeg)):
+            app.start_capture(66)
+            self.pump()
+        self.assertEqual(len(app.chat.photos), 1)
+        self.assertFalse(app.chat.has_photo)
+        self.assertIsNone(app.chat.pending)
+        self.assertFalse(app.retry_last_photo(66))
+
+    def test_sixel_clips_in_pixels_and_avoids_repeat_redraws(self):
+        self.assertIsNone(app.photo_history.preview(b'broken'))
+        image = app.photo_history.preview(self.jpeg())
+        photo = app.photo_history.Photo(1, image)
+        data = photo.render((6, 13), 66, 8, 0, 8)
+        self.assertIn(b'"1;1;136;102', data)
+        self.assertTrue(data.endswith(b'\x1b\\'))
+        self.assertIn(b'"1;1;136;48', photo.render((6, 13), 66, 8, 4, 4))
+        self.assertIn(b'"1;1;256;192', photo.render((6, 13), 66, 15, 0, 15))
+        app.chat.photos = [photo]
+        app.header_lines.append([('Header', 0)])
+        app.chat.history.extend([[] for _ in range(40)])
+        scr = Mock()
+        scr.getmaxyx.return_value = (17, 66)
+        with patch.object(app.photo_history, 'cell_size', return_value=(6, 13)), \
+                patch.object(photo, 'draw') as draw:
+            app.draw_screen(scr, '')
+            app.draw_screen(scr, 'typing')
+            draw.assert_called_once_with((6, 13), 66, 2, skip=0, visible=8)
+            app.scroll_offset = 5
+            app.draw_screen(scr, '')
+            draw.assert_called_with((6, 13), 66, 1, skip=4, visible=4)
+            app.scroll_offset = 10
+            app.draw_screen(scr, '')
+            self.assertEqual(draw.call_count, 2)
+            self.assertEqual(scr.clear.call_count, 3)
+
+    def test_photo_browser_uses_local_history_and_keeps_place(self):
+        photos = [Mock(first_row=1), Mock(first_row=30)]
+        app.chat.photos = photos
+        scr = Mock()
+        scr.getmaxyx.return_value = (17, 66)
+        scr.getch.side_effect = [curses.KEY_RIGHT, curses.KEY_LEFT, curses.KEY_F2]
+        with patch.object(app.photo_history, 'cell_size', return_value=(6, 13)):
+            app.show_photos(scr)
+        self.assertEqual([p.draw.call_count for p in photos], [2, 1])
+        self.assertEqual(app.scroll_offset, 0)
+        self.assertEqual(self.calls, [])
+
+    def test_empty_browser_and_restart_hint_leave_history_alone(self):
+        app.chat_history.append([('Previous answer', 0)])
+        scr = Mock()
+        scr.getmaxyx.return_value = (17, 66)
+        scr.getch.side_effect = [curses.KEY_LEFT, curses.KEY_RIGHT, curses.KEY_F2]
+        app.show_photos(scr)
+        self.assertIn('No photos yet', scr.addnstr.call_args.args[2])
+        with patch.object(app, 'restart_confirm_active', True):
+            app.draw_screen(scr, 'x' * 75)
+        self.assertTrue(any('F6 again' in a.args[2] for a in scr.addstr.call_args_list))
+        self.assertEqual(app.chat_history, [[('Previous answer', 0)]])
+
+    def test_camera_profile_and_no_cropped_preview(self):
+        with patch.object(app.subprocess, 'Popen') as popen, patch.object(app.threading, 'Thread'):
+            app.Viewfinder()
+        video, display = [call.args[0] for call in popen.call_args_list]
+        for flag in ('--keepaspect=yes', '--video-zoom=0', '--panscan=0',
+                     '--demuxer-rawvideo-w=256', '--demuxer-rawvideo-h=192'):
+            self.assertIn(flag, display)
+        with patch.object(app.subprocess, 'run', return_value=NS(returncode=0, stdout=self.jpeg())) as run:
+            app._run_capture(app.PendingCapture())
+        still = run.call_args.args[0]
+        for cmd in (still, video):
+            for key, value in [('--exposure', 'sport'), ('--contrast', '1.1'),
+                               ('--width', '2048'), ('--height', '1536')]:
+                self.assertEqual(cmd[cmd.index(key)+1], value)
+        self.assertIn('--immediate', still)
+        self.assertIn('cdn_off', still)
+
+    def test_help_and_symbol_hints_fit_screen(self):
+        with patch.object(app, 'get_wlan_ip', return_value='192.168.1.131'):
+            for page in (app.get_keyboard_splash_lines(), app.get_startup_splash_lines()):
+                self.assertLessEqual(len(page), 13)
+                self.assertTrue(all(len(line) <= 65 for line in page))
+        with patch.object(app, 'sym_active', True):
+            self.assertEqual(app.process_key_input(' '), '=')
+            self.assertFalse(app.sym_active)
+            self.assertEqual(app.process_key_input(' '), ' ')
 
     def test_notes_photo_and_followup_share_history(self):
         app.send_class_context('MECH4310', 'Use velocity VX.', 70)

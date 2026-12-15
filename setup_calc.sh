@@ -14,6 +14,7 @@ git clone https://github.com/evan-sie/calc.git /root/calc
 
 echo "Step 4: Copy files"
 cp /root/calc/casio_ai.py /root/casio_ai.py
+cp /root/calc/photo_history.py /root/photo_history.py
 cp /root/calc/wifi_manager.py /root/wifi_manager.py
 cp /root/calc/run_ai.sh /root/run_ai.sh
 cp /root/calc/cyberdeck_boot.sh /root/cyberdeck_boot.sh

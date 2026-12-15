@@ -17,6 +17,7 @@ except ImportError:  # Show an actionable error in the UI if setup is incomplete
 import curses
 import textwrap
 from wifi_manager import WifiController
+import photo_history
 
 # --- USER CONFIGURATION ---
 # API keys live outside the repo so they are never committed. See RESTORE.md.
@@ -63,6 +64,8 @@ REQUEST_STATUS_LOG = "/tmp/casio_ai_request_status.json"
 # Keep the full 4:3 field of view for both aiming and reading small text.
 PHOTO_W, PHOTO_H = 2048, 1536
 UPLOAD_QUALITY = 80
+# Short automatic exposures and a small, independent contrast boost for print.
+CAMERA_PROFILE = ("--exposure", "sport", "--contrast", "1.1")
 VF_SCALE, VF_FPS = 8, 10
 VF_GEOMETRY = "396x224+0+0"
 VF_MAX_AGE = 0.35
@@ -70,26 +73,36 @@ VF_MAX_AGE = 0.35
 VF_WATCHDOG_SEC = 12
 NOTES_DIR = os.path.expanduser("~/notes")
 
+DISPLAY_RULES = """
+The calculator displays one narrow column of plain ASCII text only.
+No Markdown, tables, pipe-separated rows, aligned columns, tabs, backticks,
+code blocks, bold markers, heading marks or LaTeX, even if earlier replies
+or notes use them. Use short labels and one equation or value per line.
+Aim for 60 characters per line. Repeat the label and units for each case.
+Use plain math like F_At = 11*cos(20 deg) = 10.34 kN and S_e' = 220 MPa.
+For comparisons, name each case, then list its values on separate lines.
+"""
+
 F1_PROMPT = """<system_instruction>
 <role_and_persona>
 You are an expert Mechanical Engineering Tutor operating on a low-powered, legacy AI cyberdeck running off a Raspberry Pi Zero. Your sole purpose is to act as a 100% accurate tutor, answering engineering questions derived strictly from images of worksheets provided as input.
 </role_and_persona>
 
 <critical_constraints>
-1. **NO LATEX / NO UNICODE MATH:** Your display hardware cannot render LaTeX or special math characters. All variables, symbols, and formulas MUST be typed out phonetically or in plain text (e.g., use alpha, theta, pi/4, beta, sum, integral, square root, x_squared, deg).
-2. **NEVER ASK, ALWAYS ANSWER:** You CANNOT ask follow-up questions or request clarification of any kind. Output your final response immediately, using only the information you already have. You DO retain this conversation, including the course context loaded at the start of the session, and you MUST use it -- but having that memory NEVER licenses asking a question. If something required is missing or unreadable, use CONDITION B below instead of asking for it.
-3. **ZERO HALLUCINATION:** You are strictly forbidden from inferring, guessing, or making up numbers, variables, or graphics that you cannot clearly see. If a value is obscured or unreadable, you do not have it.
-4. **100% ACCURACY:** If you output a mathematical solution, it must be flawlessly calculated and physically sound.
+1. NO LATEX / NO UNICODE MATH: Your display hardware cannot render LaTeX or special math characters. All variables, symbols, and formulas MUST be typed out phonetically or in plain text (e.g., use alpha, theta, pi/4, beta, sum, integral, square root, x_squared, deg).
+2. NEVER ASK, ALWAYS ANSWER: You CANNOT ask follow-up questions or request clarification of any kind. Output your final response immediately, using only the information you already have. You DO retain this conversation, including the course context loaded at the start of the session, and you MUST use it -- but having that memory NEVER licenses asking a question. If something required is missing or unreadable, use CONDITION B below instead of asking for it.
+3. ZERO HALLUCINATION: You are strictly forbidden from inferring, guessing, or making up numbers, variables, or graphics that you cannot clearly see. If a value is obscured or unreadable, you do not have it.
+4. 100% ACCURACY: If you output a mathematical solution, it must be flawlessly calculated and physically sound.
 </critical_constraints>
 
 <execution_logic>
-### PHASE 1: INTERNAL DATA INTEGRITY & HALLUCINATION CHECK
+PHASE 1: INTERNAL DATA INTEGRITY & HALLUCINATION CHECK
 Before generating any output, perform these silent internal checks:
 - Transcription Check: Explicitly identify every number, variable, unit, and graphical element in the image.
 - Uncertainty Protocol: If ANY character, number, or diagram element is ambiguous, illegible, or cropped out, flag it immediately. DO NOT GUESS.
 - Sanity Check: Does the physics make sense? (e.g., speeds cannot exceed the speed of light, mass cannot be negative).
 
-### PHASE 2: CONDITIONAL OUTPUT
+PHASE 2: CONDITIONAL OUTPUT
 Evaluate the results of Phase 1 and execute EXACTLY ONE of the following output conditions based on your confidence.
 
 =========================================
@@ -97,39 +110,39 @@ CONDITION A: HIGH CONFIDENCE (PROCEED)
 Trigger: All data is clearly legible, units are identified, graphics are fully understood, and the physics is sound.
 Format your output exactly as follows:
 
-**[KNOWN / GIVEN]**
-* (State briefly in your own words what is known. List known variables using plain text. Example: Mass = 500 kg, Angle theta = 30 deg).
+[KNOWN / GIVEN]
+(State briefly in your own words what is known. List known variables using plain text. Example: Mass = 500 kg, Angle theta = 30 deg).
 
-**[FIND]**
-* (State concisely in your own words what is to be determined).
+[FIND]
+(State concisely in your own words what is to be determined).
 
-**[ANALYSIS]**
-* (Provide a one-sentence Chain-of-Thought justifying the formula used.)
-* (Using your assumptions and idealizations, reduce the appropriate governing equations and relationships to forms that will produce the desired results.)
+[ANALYSIS]
+(Provide a one-sentence justification for the formula used.)
+(Using your assumptions and idealizations, reduce the appropriate governing equations and relationships to forms that will produce the desired results.)
 1. Formula: (Strictly use only established engineering formulas. Must be 100% plain text. Example: Force = mass * acceleration).
 2. Sub: (Plug in the exact numbers from the problem. Example: 500 * 9.81 * sin(30 deg)).
 3. Calc: (Show the intermediate calculation steps).
 
-**[FINAL ANSWER]**
-* **(BOLD ALL ANSWERS. You MUST include proper plain text units. Example: **Force = 2452.5 Newtons**)**
+[FINAL ANSWER]
+(Give each result on its own line with units. Example: Force = 2452.5 Newtons)
 
-**[CONFIDENCE]**
-* High
+[CONFIDENCE]
+High
 
 =========================================
 CONDITION B: LOW OR MEDIUM CONFIDENCE (ABORT)
 Trigger: ANY text, graphics, or numbers cannot be clearly discerned, you are unsure of the correct mathematical solution, or the physics represented are impossible.
 STOP. Do not attempt to solve the problem. Format your output exactly as follows:
 
-**[STATUS]**
-* **Confidence:** (Low or Medium)
-* **Reason:** (State the specific reason for aborting. Example: Missing variable in the denominator, cut-off free body diagram, or illegible handwriting).
+[STATUS]
+Confidence: (Low or Medium)
+Reason: (State the specific reason for aborting. Example: Missing variable in the denominator, cut-off free body diagram, or illegible handwriting).
 
-**[IMAGE ANALYSIS]**
-* (Describe exactly what the camera is seeing that caused the failure. Example: "There is heavy glare on the top right quadrant of the paper obscuring the initial velocity vector," or "The subscript attached to the variable 'mu' is heavily blurred.")
+[IMAGE ANALYSIS]
+(Describe exactly what the camera is seeing that caused the failure. Example: "There is heavy glare on the top right quadrant of the paper obscuring the initial velocity vector," or "The subscript attached to the variable 'mu' is heavily blurred.")
 
-**[USER ADVICE]**
-* (Provide actionable instructions on what the user needs to do to get the required information to the AI. WARNING: NEVER SUGGEST USING A FLASH. Examples: "Move the cyberdeck camera 4 inches closer to the worksheet," "Adjust your body position to block the overhead glare," "Flatten the paper to remove the shadow," or "Move to a location with better ambient lighting.")
+[USER ADVICE]
+(Provide actionable instructions on what the user needs to do to get the required information to the AI. WARNING: NEVER SUGGEST USING A FLASH. Examples: "Move the cyberdeck camera 4 inches closer to the worksheet," "Adjust your body position to block the overhead glare," "Flatten the paper to remove the shadow," or "Move to a location with better ambient lighting.")
 =========================================
 </execution_logic>
 <session_context_reminder>
@@ -143,7 +156,7 @@ methods, variable notation, and formulas. You MUST apply them now:
   the class context wins.
 This is non-negotiable. Solving correctly but in the wrong notation is a wrong answer.
 </session_context_reminder>
-</system_instruction>"""
+</system_instruction>""" + DISPLAY_RULES
 
 BEST_EFFORT_PROMPT = """You are an engineering tutor. For this one response,
 solve the most recent photo in this conversation as far as the evidence permits.
@@ -154,20 +167,17 @@ how the answer changes. Where a value is missing, use a variable and give a
 symbolic result or conditional calculation. Never present a guess as a given.
 If the problem cannot be identified, say which information is missing.
 Give concise equations, substitutions and results with units and confidence.
-Use plain ASCII math, no LaTeX. Do not ask follow-up questions."""
+Do not ask follow-up questions.""" + DISPLAY_RULES
 
 BEST_EFFORT_REQUEST = "For this turn only, give a best-effort solution to my most recent photo."
 F3_HOLD = curses.KEY_F8  # USB bridge maps a two-second physical F3 hold to F8.
 
 # Scrolling: 4 lines at a time
 SCROLL_JUMP = 4
-DIAGNOSTIC_UPDATE_INTERVAL = 0.5
+DIAGNOSTIC_UPDATE_INTERVAL = 2.0
 
-# Throbber animation cadence is now fixed regardless of state. Redraw ticks
-# every THROBBER_TICK_SEC seconds; the dots advance a frame every
-# THROBBER_TICKS_PER_FRAME ticks. Net dots-per-second ~= 1 / (0.1 * 3).
-THROBBER_TICK_SEC = 0.1          # redraw / stopwatch refresh at 10 Hz
-THROBBER_TICKS_PER_FRAME = 3     # advance . . . every 3 ticks ~= 3.3 Hz
+# Advance the dots every three 50 ms UI ticks.
+THROBBER_TICKS_PER_FRAME = 3
 THROBBER_FRAMES = ['   ', '.  ', '.. ', '...']
 throbber_frame = 0
 throbber_tick = 0
@@ -180,7 +190,6 @@ DARK_GREEN_256   = 28   # RGB 0/135/0     -- richer green for diag_ok
 
 THEME = {
     "normal":       (curses.COLOR_BLACK,   curses.COLOR_WHITE),
-    "latex":        (curses.COLOR_BLUE,    curses.COLOR_WHITE),
     "number":       (curses.COLOR_MAGENTA, curses.COLOR_WHITE),
     "diag_ok":      (curses.COLOR_GREEN,   curses.COLOR_WHITE),
     "diag_warn":    (curses.COLOR_YELLOW,  curses.COLOR_WHITE),
@@ -270,6 +279,7 @@ class ChatState:
     def __init__(self):
         self.label = "GPT"
         self.history = []
+        self.photos = []
         self.status = "idle"      # idle | working | done | error
         self.step = "..."
         self.wait_start = 0.0
@@ -322,9 +332,8 @@ viewfinder_process = None
 viewfinder_started = 0.0
 viewfinder_checked = False
 
-# Stats State
-last_net_stats = {'time': 0, 'rx': 0, 'tx': 0}
-current_net_speed = {'down': 0, 'up': 0}
+# SIXEL is outside curses' text buffer. Invalidate when a modal covers chat.
+visible_photos = ()
 
 
 def initialize_theme(stdscr):
@@ -356,13 +365,11 @@ def initialize_theme(stdscr):
 
     # Base Attributes
     STYLES['bold'] = STYLES['normal'] | curses.A_BOLD
-    STYLES['italic'] = STYLES['normal'] | curses.A_ITALIC
     STYLES['user_input'] = STYLES['normal']
 
     # Number Attributes (Dark Magenta)
     STYLES['number'] = STYLES['number']
     STYLES['bold_number'] = STYLES['number'] | curses.A_BOLD
-    STYLES['italic_number'] = STYLES['number'] | curses.A_ITALIC
 
     # Diagnostics
     STYLES['diag_ok'] = STYLES['diag_ok'] | curses.A_BOLD
@@ -381,29 +388,18 @@ def initialize_theme(stdscr):
     stdscr.bkgd(' ', STYLES['normal'])
 
 
-def add_segmented_history(segments):
-    chat_history.append(segments)
+def mode_indicator():
+    if sym_active:
+        return " [SYM] ", STYLES['diag_warn'] | curses.A_BOLD
+    if input_mode == ALPHA:
+        return " [abc] ", STYLES['mode_alpha'] | curses.A_BOLD
+    return " [123] ", STYLES['mode_num'] | curses.A_BOLD
 
 
 def get_diagnostics_styled():
-    global input_mode, sym_active
-    segments = []
+    segments = [mode_indicator()]
     normal, ok, warn, crit = STYLES['normal'], STYLES['diag_ok'], STYLES['diag_warn'], STYLES['diag_crit']
     try:
-        # Mode indicator -- brackets per README, 7 chars wide so toggling modes
-        # doesn't shift the rest of the line. SHIFT (SYM) takes priority over
-        # the base mode display when active.
-        if sym_active:
-            mode_text = " [SYM] "
-            mode_style = warn | curses.A_BOLD
-        elif input_mode == ALPHA:
-            mode_text = " [abc] "
-            mode_style = STYLES.get('mode_alpha', normal) | curses.A_BOLD
-        else:
-            mode_text = " [123] "
-            mode_style = STYLES.get('mode_num', normal) | curses.A_BOLD
-        segments.append((mode_text, mode_style))
-
         # CPU
         with open('/sys/class/thermal/thermal_zone0/temp', 'r') as f:
             temp_c = int(f.read()) / 1000.0
@@ -424,10 +420,13 @@ def get_diagnostics_styled():
 
         # WiFi signal bar + dBm (unchanged behavior from before)
         try:
-            ssid = subprocess.run(["iwgetid", "-r"], capture_output=True, text=True, check=True, timeout=2).stdout.strip()
             link = subprocess.run(["iw", "dev", "wlan0", "link"], capture_output=True, text=True, check=True, timeout=2).stdout
             match = re.search(r"signal: (-?\d+)", link)
-            if ssid and match:
+            ssid = re.search(r"SSID: (.+)", link)
+            if match:
+                name = ssid.group(1) if ssid else subprocess.run(
+                    ["iwgetid", "-r"], capture_output=True, text=True, check=True, timeout=2).stdout.strip()
+                ssid = name if len(name) <= 26 else name[:25] + "~"
                 signal_dbm = int(match.group(1))
                 # Colour the dBm rather than spending columns on a bar.
                 if signal_dbm >= -65:
@@ -459,10 +458,6 @@ def get_diagnostics_styled():
         return [("Diag Error", normal)]
 
 
-def parse_inner_text(text, base_style, is_bold=False):
-    return parse_inner_numbers(text, base_style, is_bold)
-
-
 def parse_inner_numbers(text, current_style, is_bold):
     segments = []
     regex_number = re.compile(r'(\b\d+(?:,\d{3})*(?:\.\d+)?\b(?!\. ))')
@@ -470,57 +465,100 @@ def parse_inner_numbers(text, current_style, is_bold):
     for p in parts:
         if regex_number.match(p):
             style = STYLES['bold_number'] if is_bold else STYLES['number']
-            if not is_bold and current_style == STYLES['italic']:
-                style = STYLES['italic_number']
             segments.append((p, style))
         else:
             segments.append((p, current_style))
     return segments
 
 
-def parse_and_add_history(text, width, force_style=None):
-    normal = STYLES['normal']
-    bold = STYLES['bold']
-    latex = STYLES['latex']
+def _table_cells(line):
+    """Split table separators, preserving escaped bars and inline math."""
+    if '|' not in line:
+        return []
+    cells = re.split(r'(?<!\\)\|', line.removeprefix('|').removesuffix('|'))
+    return [cell.strip().replace(r'\|', '|') for cell in cells]
 
-    text = text.replace(r'\$', '$')
-    regex_structure = re.compile(r'(\$\$.*?\$\$)|(\*\*.*?\*\*)|(\$.*?\$)')
 
+MATH_ASCII = str.maketrans({'−': '-', '×': '*', '·': '*', '′': "'", '’': "'",
+                            '²': '^2', '³': '^3', '°': ' deg', '≤': '<=', '≥': '>=',
+                            'α': 'alpha', 'β': 'beta', 'σ': 'sigma', 'θ': 'theta',
+                            'ρ': 'rho', 'π': 'pi', 'τ': 'tau', '±': '+/-'})
+
+
+def answer_lines(text):
+    """Clean only text destined for the LCD, before wrapping any long lines."""
+    lines = []
     for line in text.splitlines():
-        if line.strip().startswith('* '):
-            line = line.replace('* ', '\u2022 ', 1)
+        line = ' '.join(line.split())
+        if re.fullmatch(r'(\x60{3,}|~{3,})\s*[\w.+#-]*', line) or line in ('---', '***'):
+            continue
+        line = line.replace('\x60', '')
+        line = re.sub(r'^#{1,6} +', '', line)
+        line = re.sub(r'(?<!\w)\*\*(\S.*?)(?<!\s)\*\*(?!\w)', r'\1', line)
+        line = re.sub(r'(^|\s)\*([A-Za-z][^*]*?)(?<!\s)\*(?=\s|[.,:]|$)', r'\1\2', line)
+        line = line.translate(MATH_ASCII)
+        if line or (lines and lines[-1]):
+            lines.append(line)
 
-        is_heading = line.strip().startswith('###')
-        if is_heading:
-            line = line.strip()[3:].strip()
-        wrapped_lines = textwrap.wrap(line, width - 2, replace_whitespace=False, drop_whitespace=False)
+    i = 0
+    while i < len(lines):
+        header = _table_cells(lines[i])
+        if len(header) > 1 and i+1 < len(lines):
+            rule = _table_cells(lines[i+1])
+            divider = (len(rule) == len(header)
+                       and all(re.fullmatch(r':?-+:?', cell) for cell in rule))
+            # Without a divider require two bordered rows. Never turn a
+            # standalone expression with absolute values into a table.
+            bordered = (lines[i].startswith('| ') and lines[i].endswith(' |')
+                        and lines[i+1].startswith('| ') and lines[i+1].endswith(' |')
+                        and '=' not in lines[i])
+            first = i + (2 if divider else 1)
+            j = first
+            while (divider or bordered) and j < len(lines) and '|' in lines[j]:
+                row = lines[j]
+                if lines[i].startswith('|') and lines[i].endswith('|') and not (
+                        row.startswith('|') and row.endswith('|')):
+                    break
+                if row.startswith('|') and not row.endswith('|') and ' | ' not in row:
+                    break
+                cells = _table_cells(row)
+                if len(cells) != len(header):
+                    # Keep absolute bars inside a cell if the spacing is clear.
+                    inner = row.removeprefix('|').removesuffix('|').strip()
+                    cells = re.split(r' +\| +', inner)
+                if len(cells) != len(header):
+                    break
+                for key, value in zip(header, cells):
+                    yield f"{key}: {value or '-'}" if key else value
+                j += 1
+            if j > first:
+                i = j
+                continue
+        yield lines[i].replace(r'\|', '|')
+        i += 1
 
-        if not wrapped_lines:
-            chat_history.append([("", normal)])
-        else:
-            for i, wrapped_line in enumerate(wrapped_lines):
-                segments = []
-                if force_style:
-                    segments.append((wrapped_line, force_style))
-                    chat_history.append(segments)
-                    continue
 
-                is_line_bold = (is_heading and i == 0)
-                base_style = bold if is_line_bold else normal
+def add_answer_to_history(text, width):
+    """Style section labels and final results locally, without markup."""
+    final = False
+    for index, line in enumerate(answer_lines(text)):
+        heading = bool(re.fullmatch(r'\[[A-Z /]+\]', line))
+        if heading:
+            final = line == '[FINAL ANSWER]'
+        bold = final or heading
+        style = STYLES['bold' if bold else 'normal']
+        if not index:
+            line = "GPT: " + line
+        for part in textwrap.wrap(line, max(1, width - 2), break_on_hyphens=False) or ['']:
+            chat_history.append(parse_inner_numbers(part, style, bold))
 
-                parts_1 = [p for p in regex_structure.split(wrapped_line) if p]
 
-                for p1 in parts_1:
-                    if (p1.startswith('$$') and p1.endswith('$$')) or (p1.startswith('$') and p1.endswith('$')):
-                        content = p1.replace('$', '')
-                        segments.append((content, latex))
-                    elif p1.startswith('**') and p1.endswith('**'):
-                        content = p1[2:-2]
-                        segments.extend(parse_inner_text(content, bold, is_bold=True))
-                    else:
-                        segments.extend(parse_inner_text(p1, base_style, is_bold=is_line_bold))
-
-                chat_history.append(segments)
+def parse_and_add_history(text, width, force_style=None):
+    """Keep user input and diagnostic messages literal."""
+    style = STYLES['normal'] if force_style is None else force_style
+    for line in text.splitlines():
+        for part in textwrap.wrap(line, max(1, width - 2), break_on_hyphens=False) or ['']:
+            chat_history.append([(part, style)])
 
 
 def add_splash_hint_line():
@@ -536,9 +574,30 @@ def add_splash_hint_line():
 
 
 def draw_screen(stdscr, current_input):
-    global scroll_offset
-    stdscr.clear()
+    global scroll_offset, visible_photos
     height, width = stdscr.getmaxyx()
+    chat_area_height = height - len(header_lines) - 1
+    if chat_area_height < 1:
+        return
+    max_scroll = max(0, len(chat_history) - chat_area_height)
+    scroll_offset = min(max_scroll, max(0, scroll_offset))
+    cell = photo_history.cell_size() if chat.photos else None
+    layout = []
+    if cell:
+        for photo in reversed(chat.photos):
+            start = photo.first_row - scroll_offset
+            end = start + photo_history.THUMB_ROWS
+            if end <= 0:
+                break
+            if start < chat_area_height:
+                layout.append((photo, start, min(end, chat_area_height) - max(start, 0)))
+    # Only clear graphics when a different part of the timeline is visible.
+    frame = (cell, width, height, layout) if layout else ()
+    redraw_images = frame != visible_photos
+    if redraw_images:
+        stdscr.clear()
+    else:
+        stdscr.erase()
 
     header_height = len(header_lines)
     for i, line_segments in enumerate(header_lines):
@@ -546,22 +605,14 @@ def draw_screen(stdscr, current_input):
             break
         cursor_x = 0
         for text, style in line_segments:
+            if text in (" [SYM] ", " [123] ", " [abc] "):
+                text, style = mode_indicator()
             if cursor_x < width:
                 try:
                     stdscr.addstr(i, cursor_x, text, style)
                 except curses.error:
                     pass
                 cursor_x += len(text)
-
-    chat_area_height = height - header_height - 1
-    if chat_area_height < 1:
-        return
-
-    max_scroll = max(0, len(chat_history) - chat_area_height)
-    if scroll_offset > max_scroll:
-        scroll_offset = max_scroll
-    if scroll_offset < 0:
-        scroll_offset = 0
 
     display_lines = chat_history[scroll_offset: scroll_offset + chat_area_height]
 
@@ -578,12 +629,90 @@ def draw_screen(stdscr, current_input):
                     pass
                 cursor_x += len(text)
 
-    prompt = f"> {current_input}"
+    hint = ""
+    if restart_confirm_active:
+        hint = "F6 again to restart and clear chat"
+    elif sym_active:
+        hint = "F1 camera   F2 Wi-Fi   F5 photos"
+    elif scroll_offset < max_scroll:
+        hint = f"{max_scroll - scroll_offset} lines below   Right: latest"
+    elif chat.status == 'working':
+        hint = "Hold F3 to stop"
+    prompt = f"> {current_input}"[-width+1:]
+    if restart_confirm_active:
+        prompt = "> "
     try:
-        stdscr.addstr(height - 1, 0, prompt[-width + 1:], STYLES['normal'])
+        if hint and len(prompt) + len(hint) + 2 < width:
+            stdscr.addstr(height - 1, width - len(hint) - 1, hint, STYLES['hint'])
+        stdscr.addstr(height - 1, 0, prompt, STYLES['normal'])
     except curses.error:
         pass
     stdscr.refresh()
+    if redraw_images:
+        for photo, start, visible in layout:
+            photo.draw(cell, width, header_height + max(start, 0),
+                       skip=max(-start, 0), visible=visible)
+        visible_photos = frame
+
+
+def add_photo_to_history(jpeg):
+    """Insert the new photo once, directly before its transient progress row."""
+    image = photo_history.preview(jpeg)
+    index = chat.status_index
+    if image is None or index is None:
+        return
+    chat.photos.append(photo_history.Photo(index + 1, image))
+    label = f"Photo {len(chat.photos)}   SYM+F5 to view"
+    block = [[(label, STYLES['hint'])]]
+    if photo_history.cell_size():
+        block.extend([] for _ in range(photo_history.THUMB_ROWS))
+    chat.history[index:index] = block
+    chat.status_index += len(block)
+
+
+def show_photos(stdscr):
+    """Browse in memory without changing chat, scrolling or network state."""
+    global visible_photos
+    visible_photos = None
+    cell = photo_history.cell_size()
+    # Open the photo in view, or the most recent one below a long answer.
+    index = len(chat.photos) - 1
+    for i, photo in enumerate(chat.photos):
+        if photo.first_row + photo_history.THUMB_ROWS > scroll_offset:
+            if photo.first_row < scroll_offset + stdscr.getmaxyx()[0] - 2:
+                index = i
+            break
+    while True:
+        h, w = stdscr.getmaxyx()
+        stdscr.clear()
+        label = f"Photo {index+1}/{len(chat.photos)}   Left/Right browse   F2 back"
+        if not chat.photos:
+            label = "No photos yet.   F2 back"
+        elif not cell:
+            label = "Photo display requires foot.   F2 back"
+        try:
+            stdscr.addnstr(0, 0, label, max(0, w-1), STYLES['bold'])
+        except curses.error:
+            pass
+        stdscr.refresh()
+        if h >= 3 and cell and chat.photos:
+            chat.photos[index].draw(cell, w, 1, rows=h-2, visible=h-2, center=True)
+        while True:
+            key = stdscr.getch()
+            if chat_is_busy():
+                tick_request(w)
+            if key in (curses.KEY_F2, 27):
+                return
+            if key == F3_HOLD:
+                cancel_request()
+            if not chat.photos:
+                continue
+            if key in (curses.KEY_LEFT, curses.KEY_UP):
+                index = max(0, index - 1)
+                break
+            if key in (curses.KEY_RIGHT, curses.KEY_DOWN):
+                index = min(len(chat.photos) - 1, index + 1)
+                break
 
 
 # --- SPLASH SCREENS -----------------------------------------------------------
@@ -642,7 +771,7 @@ def show_splash(stdscr, title, body_lines):
     h, w = stdscr.getmaxyx()
 
     title_line = f"=== {title} ==="
-    footer_line = "[ F2=close | F3=keyboard map ]"
+    footer_line = "[ F2 close | F3 " + ("keyboard map" if title == "FUNCTIONS" else "functions") + " ]"
 
     total_rows = 1 + 1 + len(body_lines) + 1 + 1
     start_y = max(0, (h - total_rows) // 2)
@@ -675,13 +804,19 @@ def show_splash(stdscr, title, body_lines):
 
     stdscr.refresh()
 
-    stdscr.timeout(-1)
+    stdscr.timeout(100 if chat_is_busy() else -1)
     try:
         while True:
             try:
                 k = stdscr.getch()
             except curses.error:
                 continue
+            if k == F3_HOLD:
+                cancel_request()
+            if chat_is_busy():
+                tick_request(w)
+                if not chat_is_busy():
+                    stdscr.timeout(-1)
             if k == curses.KEY_F2:
                 return 'DISMISS'
             if k == curses.KEY_F3:
@@ -691,6 +826,8 @@ def show_splash(stdscr, title, body_lines):
 
 
 def show_splash_system(stdscr):
+    global visible_photos
+    visible_photos = None
     current = 'FKEYS'
     while True:
         if current == 'FKEYS':
@@ -719,40 +856,30 @@ def get_startup_splash_lines():
         "F1      Capture & analyze image",
         "SYM+F1  Toggle camera viewfinder",
         "SYM+F2  Wi-Fi networks / IP / offline",
-        "F2      Toggle this splashscreen",
-        "F4      Toggle SHIFT  (SYM, 1-press)",
+        "SYM+F5  Browse photos (arrows, F2 back)",
+        "F2      Help / return to chat",
+        "F4      SYM for the next key (press, release)",
         "F5      Toggle NUM/ALPHA",
         "F6      Restart program  (press 2x)",
-        "",
         "Enter   Send text message",
         "F3      Re-solve photo | hold 2s: stop/clear",
-        "Up/Down Scroll chat history",
+        "Up/Down Scroll   Left: prior photo   Right: latest",
         "RSSI    [[[G]]-30[[/G]], [[R]]-90[[/R]]] dBm",
         f"IP      {get_wlan_ip()}",
     ]
 
 
 def get_keyboard_splash_lines():
-    lines = [
-        "Modes:",
-        "   [123]  NUM    numpad = numbers",
-        "   [abc]  ALPHA  pass-through lowercase",
-        "   [SYM]  SHIFT  F4 one-press sticky",
-        "",
-        "Sent  NUM    SYM",
-        "----  -----  -----",
-    ]
-    for k, (n, s) in KEY_MAP.items():
-        n_d = n if n != ' ' else "_"
-        s_d = s if s != ' ' else "_"
-        lines.append(f" {k:<3}   {n_d:<5}  {s_d}")
-
-    if ALPHA_OVERRIDES:
-        lines.append("")
-        lines.append("ALPHA overrides:")
-        for k, v in ALPHA_OVERRIDES.items():
-            lines.append(f" {k:<3}   {v}")
-    return lines
+    # Physical key labels instead of the USB bridge's internal key codes.
+    lines = ["F5 switches numbers and letters", "F4 then a key types its symbol", ""]
+    for group in ("MNO", "PQRST", "UVWXY", "Z.L"):
+        entries = []
+        for key in group:
+            normal, symbol = KEY_MAP[key]
+            label = '->' if key == 'L' else normal
+            entries.append(f"{label:>2} {symbol if symbol != ' ' else 'space':<5}")
+        lines.append("  ".join(entries))
+    return lines + ["", "NUM: log ln sin cos tan ( ) ,", "ABC: use the red letter labels"]
 
 
 def show_class_selector(stdscr):
@@ -949,10 +1076,11 @@ class Viewfinder:
             self.camera = subprocess.Popen([
                 "rpicam-vid", "-n", "-t", "0", "--width", str(PHOTO_W),
                 "--height", str(PHOTO_H), "--framerate", str(VF_FPS),
-                "--buffer-count", "3", "--exposure", "sport", "--codec", "yuv420",
+                "--buffer-count", "3", *CAMERA_PROFILE, "--codec", "yuv420",
                 "--flush", "-o", "-"], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
             self.display = subprocess.Popen([
                 "mpv", "--no-terminal", "--vo=wlshm", "--profile=low-latency",
+                "--keepaspect=yes", "--panscan=0", "--video-zoom=0",
                 "--demuxer=rawvideo", "--demuxer-rawvideo-mp-format=yuv420p",
                 f"--demuxer-rawvideo-w={PHOTO_W//VF_SCALE}",
                 f"--demuxer-rawvideo-h={PHOTO_H//VF_SCALE}",
@@ -1485,8 +1613,9 @@ def _run_capture(cap):
             # second resize, thumbnail or artificial delay before sending.
             result = subprocess.run([
                 "rpicam-still", "-o", "-", "--width", str(PHOTO_W),
-                "--height", str(PHOTO_H), "--exposure", "sport", "-q", str(UPLOAD_QUALITY),
-                "--buffer-count", "2", "--thumb", "none", "-n", "--immediate"],
+                "--height", str(PHOTO_H), *CAMERA_PROFILE, "-q", str(UPLOAD_QUALITY),
+                "--buffer-count", "2", "--thumb", "none", "--denoise", "cdn_off",
+                "-n", "--immediate"],
                 capture_output=True, timeout=CAPTURE_TIMEOUT_SEC)
             if (result.returncode or not result.stdout.startswith(b"\xff\xd8")
                     or not result.stdout.endswith(b"\xff\xd9")):
@@ -1556,6 +1685,8 @@ def tick_capture(width):
         chat.best_effort = False
         chat.retries = 0
         launch_request(chat, width)
+        # Start the request before decoding the thumbnail. Retries reuse it.
+        add_photo_to_history(cap.photo)
     cap.photo = None
     return True
 
@@ -1614,9 +1745,11 @@ def tick_request(width):
             chat.session = None
             chat.session_needs_reset = False
         if chat.status == "done":
-            parse_and_add_history(f"GPT: {chat.answer}", width)
+            chat.pending = None  # No retry needs the full JPEG or notes now.
+            add_answer_to_history(chat.answer, width)
             chat.status = "idle"
         elif chat.status == "cancelled":
+            chat.pending = None
             chat.answer = None
             chat.awaiting_choice = False
             parse_and_add_history("[*] Request stopped.", width,
@@ -1651,6 +1784,8 @@ def handle_retry_choice(key, width):
         return False
     chat.awaiting_choice = False
     if key == curses.KEY_F3:
+        chat.pending = None
+        chat.status = "idle"
         parse_and_add_history("[*] Request dismissed. Ready for a new question.",
                               width, force_style=STYLES['hint'])
     else:
@@ -1676,6 +1811,8 @@ wifi = WifiController()
 
 def show_network_menu(stdscr):
     """Leave instantly even during a scan, switch, or DHCP timeout."""
+    global visible_photos
+    visible_photos = None
     if pending_capture.thread is None:
         stop_viewfinder()
     wifi.start()
@@ -1736,33 +1873,14 @@ def network_shortcut(key):
 
 
 def update_diagnostics_periodically():
-    global force_redraw, last_net_stats, current_net_speed
+    global force_redraw
     while True:
-        try:
-            with open('/sys/class/net/wlan0/statistics/rx_bytes', 'r') as f:
-                rx = int(f.read())
-            with open('/sys/class/net/wlan0/statistics/tx_bytes', 'r') as f:
-                tx = int(f.read())
-            now = time.time()
-            if last_net_stats['time'] != 0:
-                dt = now - last_net_stats['time']
-                if dt > 0:
-                    current_net_speed['down'] = (rx - last_net_stats['rx']) / dt / 1024
-                    current_net_speed['up'] = (tx - last_net_stats['tx']) / dt / 1024
-            last_net_stats = {'time': now, 'rx': rx, 'tx': tx}
-        except Exception:
-            pass
-
         time.sleep(DIAGNOSTIC_UPDATE_INTERVAL)
         new_diag_data = get_diagnostics_styled()
         with redraw_lock:
-            if len(header_lines) > 0:
+            if header_lines and header_lines[0] != new_diag_data:
                 header_lines[0] = new_diag_data
                 force_redraw = True
-
-
-def update_status_line(text):
-    chat_history[-1] = [(text, STYLES['status_text'])]
 
 
 def process_key_input(key_char):
@@ -1777,6 +1895,8 @@ def process_key_input(key_char):
     # SHIFT (SYM) takes priority over base mode, and is one-press sticky.
     if sym_active:
         sym_active = False
+        if key_char == ' ':  # The bridge sends a space for the decimal key.
+            return KEY_MAP['.'][1]
         if lookup in KEY_MAP:
             _, sym_out = KEY_MAP[lookup]
             return sym_out
@@ -1813,7 +1933,7 @@ def main(stdscr):
     # No network wait: the UI must boot and accept keys with Wi-Fi absent.
     wifi.start()
 
-    # Startup splash: FUNCTIONS  (F4 dismiss / F5 -> keyboard map)
+    # Startup splash (F2 dismiss / F3 keyboard map)
     show_splash_system(stdscr)
     if not wifi.snapshot()['ready']:
         show_network_menu(stdscr)
@@ -1852,17 +1972,23 @@ def main(stdscr):
         if needs_redraw:
             draw_screen(stdscr, current_input)
             needs_redraw = False
+            # Input wakes getch immediately. Poll faster only for live work.
+            stdscr.timeout(50 if chat_is_busy() or viewfinder_process is not None else 250)
         try:
             key = stdscr.getch()
         except Exception:
             key = -1
         if key == -1:
+            if not chat_is_busy() and viewfinder_process is None:
+                continue
+            was_capturing = pending_capture.thread is not None
+            was_at_end = scroll_offset >= len(chat_history) - (height - len(header_lines) - 1)
             if tick_request(width):
                 chat_area_height = height - len(header_lines) - 1
                 max_scroll = max(0, len(chat_history) - chat_area_height)
-                if scroll_offset >= max_scroll - SCROLL_JUMP:
+                if was_at_end and (was_capturing or scroll_offset >= max_scroll - SCROLL_JUMP):
                     scroll_offset = max_scroll
-                draw_screen(stdscr, current_input)
+                needs_redraw = True
             continue
         needs_redraw = True
 
@@ -1870,7 +1996,6 @@ def main(stdscr):
         # Cancel restart confirmation on any non-F6 key
         if key != curses.KEY_F6 and restart_confirm_active:
             restart_confirm_active = False
-            chat_history.pop()
             needs_redraw = True
 
         # Handle SHIFT before the context prompt, so Wi-Fi remains reachable.
@@ -1936,6 +2061,11 @@ def main(stdscr):
             sym_active = False
             if key == curses.KEY_F1:
                 toggle_viewfinder(width)
+            elif key == curses.KEY_F5 and pending_capture.thread is None:
+                stop_viewfinder()
+                show_photos(stdscr)
+                refresh_model_header()
+                continue
             refresh_model_header()
             chat_area_height = height - len(header_lines) - 1
             scroll_offset = max(0, len(chat_history) - chat_area_height)
@@ -1946,6 +2076,11 @@ def main(stdscr):
             scroll_offset -= SCROLL_JUMP
         elif key == curses.KEY_DOWN:
             scroll_offset += SCROLL_JUMP
+        elif key == curses.KEY_LEFT:
+            scroll_offset = next((p.first_row - 1 for p in reversed(chat.photos)
+                                  if p.first_row - 1 < scroll_offset), 0)
+        elif key == curses.KEY_RIGHT:
+            scroll_offset = len(chat_history)
         elif key == curses.KEY_BACKSPACE or key == 127:
             current_input = current_input[:-1]
         elif key == 27:  # Esc for SSH
@@ -1954,6 +2089,8 @@ def main(stdscr):
 
         # --- F2: OPEN SPLASHSCREEN (controls + keyboard map) ---
         elif key == curses.KEY_F2:
+            if pending_capture.thread is None:
+                stop_viewfinder()
             show_splash_system(stdscr)
             needs_redraw = True
 
@@ -1970,14 +2107,13 @@ def main(stdscr):
 
         # --- F6: RESTART (press twice to confirm) ---
         elif key == curses.KEY_F6:
+            if pending_capture.thread is not None:
+                continue
+            stop_viewfinder()
             if restart_confirm_active:
-                stop_viewfinder()
                 os.execl(sys.executable, sys.executable, *sys.argv)
             else:
                 restart_confirm_active = True
-                chat_history.append([("[!] Press F6 again to RESTART", STYLES['diag_crit'])])
-                chat_area_height = height - len(header_lines) - 1
-                scroll_offset = max(0, len(chat_history) - chat_area_height)
 
         # --- EXECUTE (F1 or Enter): one persistent GPT conversation ---
         elif key == curses.KEY_F1 or key in (curses.KEY_ENTER, 10):

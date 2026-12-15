@@ -2979,3 +2979,29 @@ two-second hold. Tap F3 in chat for a one-turn best-effort follow-up about
 the most recent photo in the conversation. The next question automatically
 uses normal instructions. Hold F3 to stop a request or clear the input.
 Rebuild the bridge when restoring the app. See RESTORE.md.
+
+## 2026-12-15 - Calculator display and camera updates
+
+Direct F1 starts the camera on demand. Skipping the extra colour denoise
+pass reduced processing time on the Zero 2 W. A cold first shot can still
+take around three seconds. Both paths keep 2048 x 1536, sport exposure
+and 1.1 contrast. The 256 x 192 preview fits the full 4:3 frame between
+side margins on the 396 x 224 display.
+
+The chat inserts a thumbnail when uploading starts. Failed or stopped
+uploads remain visible, and retries reuse the entry. Foot renders the
+visible area with SIXEL. Only small session previews stay in memory
+after success. No local photo files are created by this feature.
+Provider storage and conversation chaining are unchanged.
+
+- Left jumps back to a photo. Right returns to the latest message.
+- F4 then F5 opens the photo in view or the latest one. Arrows browse
+  the session and F2 returns to the same position in chat.
+- F4 shows shortcuts beside the prompt. F2 then F3 opens a compact
+  keyboard guide. Restart confirmation stays outside the conversation.
+
+Normal and F3 prompts request one column of plain math. The display also
+converts Markdown tables to labeled values and removes code fences,
+backticks and emphasis before wrapping the answer. This leaves the original
+model response and summary events separate. Wi-Fi diagnostics typically
+use one command every two seconds and skip unchanged redraws.
