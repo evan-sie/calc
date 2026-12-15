@@ -6,7 +6,6 @@ import time
 import threading
 import io
 import ctypes as ct
-import socket
 import base64
 import json
 from PIL import Image
@@ -52,7 +51,7 @@ AUTO_RETRY_LIMIT = 1
 CAPTURE_TIMEOUT_SEC = 30
 
 # Stop waiting on an API call rather than hanging on a half-open socket when
-# the hotspot drops. The SDK defaults to minutes.
+# the hotspot drops.
 REQUEST_TIMEOUT_SEC = 120
 # Per-request counters only: no prompts, images, answers, keys, or summary text.
 REQUEST_STATUS_LOG = "/tmp/casio_ai_request_status.json"
@@ -285,7 +284,6 @@ class ChatState:
         self.thread = None
         self.session = None       # warmed during startup, reused across requests
         self.session_lock = threading.Lock()
-        self.stream = None
         self.completed_response = None
         self.cancel_event = threading.Event()
         self.cancel_thread = None
@@ -650,14 +648,13 @@ def draw_screen(stdscr, current_input):
         hint = f"{max_scroll - scroll_offset} lines below   Right: latest"
     elif chat.status == 'working':
         hint = "Hold F3 to stop"
-    prompt = "> " if restart_confirm_active else f"> {current_input}"[-width+1:]
-    editing = bool(current_input) and not restart_confirm_active
-    prompt_x = max(0, width - 1 - len(prompt)) if editing else 0
+    # Keep the input marker fixed even when a long draft scrolls horizontally.
+    tail = "" if restart_confirm_active else current_input[-max(1, width - 3):]
+    prompt = ("> " + tail)[:max(0, width - 1)]
     try:
         if hint and len(prompt) + len(hint) + 2 < width:
-            hint_x = 0 if editing else width - len(hint) - 1
-            stdscr.addstr(height - 1, hint_x, hint, STYLES['hint'])
-        stdscr.addstr(height - 1, prompt_x, prompt, STYLES['normal'])
+            stdscr.addstr(height - 1, width - len(hint) - 1, hint, STYLES['hint'])
+        stdscr.addstr(height - 1, 0, prompt, STYLES['normal'])
     except curses.error:
         pass
     stdscr.refresh()
@@ -695,21 +692,28 @@ def zoom_photo(stdscr, photo, cell):
         return False
     try:
         h, w = stdscr.getmaxyx()
+        zoom.start(cell, w, h-2)
         box = zoom.bounds(cell, w, h-2)
         previous = None
         while True:
-            if previous != box:
+            if previous != (zoom.level, box):
                 stdscr.clear()
-                label = f"1:1   Arrows pan   EXE/F2 fit   x{box[0]} y{box[1]}"
+                next_level = "fit" if zoom.level == zoom.maximum else f"{zoom.level*2}x"
+                label = f"{zoom.level}x  Arrows pan  EXE {next_level}  F2 fit  x{box[0]} y{box[1]}"
                 stdscr.addnstr(0, 0, label, max(0, w-1), STYLES['bold'])
                 stdscr.refresh()
                 zoom.draw(box)
-                previous = box
+                previous = (zoom.level, box)
             key = stdscr.getch()
             if chat_is_busy():
                 tick_request(w)
-            if key in (curses.KEY_F2, curses.KEY_ENTER, 10, 27):
+            if key in (curses.KEY_F2, 27):
                 return True
+            if key in (curses.KEY_ENTER, 10):
+                if zoom.level == zoom.maximum:
+                    return True
+                zoom.level *= 2
+                box = zoom.bounds(cell, w, h-2)
             if key == F3_HOLD:
                 cancel_request()
             if key in PAN_KEYS:
@@ -1128,6 +1132,22 @@ def _encode_yuv420(frame):
         tj.tjDestroy(handle)
 
 
+def camera_plugins(video=False):
+    # rpicam treats an empty string as "load defaults". Point it at an
+    # empty directory instead. We use mpv and the built-in JPEG/YUV paths.
+    directory = "/run/casio-ai-camera-empty"
+    try:
+        os.makedirs(directory, mode=0o700, exist_ok=True)
+        if os.path.islink(directory) or os.listdir(directory):
+            return []
+    except OSError:
+        return []
+    args = ["--preview-libs", directory]
+    if video:
+        args += ["--encoder-libs", directory]
+    return args
+
+
 class Viewfinder:
     """One live camera. Publish only complete immutable frames to the UI."""
     def __init__(self):
@@ -1138,7 +1158,8 @@ class Viewfinder:
             self.camera = subprocess.Popen([
                 "rpicam-vid", "-n", "-t", "0", "--width", str(PHOTO_W),
                 "--height", str(PHOTO_H), "--framerate", str(VF_FPS),
-                "--buffer-count", "3", *CAMERA_PROFILE, "--codec", "yuv420",
+                "--buffer-count", "3", *CAMERA_PROFILE, *camera_plugins(video=True),
+                "--codec", "yuv420",
                 "--flush", "-o", "-"], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
             self.display = subprocess.Popen([
                 "mpv", "--no-terminal", "--vo=wlshm", "--profile=low-latency",
@@ -1147,6 +1168,8 @@ class Viewfinder:
                 f"--demuxer-rawvideo-w={PHOTO_W//VF_SCALE}",
                 f"--demuxer-rawvideo-h={PHOTO_H//VF_SCALE}",
                 f"--demuxer-rawvideo-fps={VF_FPS}", "--cache=no", "--untimed",
+                "--demuxer-readahead-secs=0", "--stream-buffer-size=8192",
+                "--load-scripts=no",
                 "--demuxer-thread=no", "--no-audio",
                 "--title=viewfinder", f"--geometry={VF_GEOMETRY}", "--no-border", "-"],
                 stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
@@ -1416,29 +1439,24 @@ class RequestCancelled(Exception):
 
 
 def create_client():
-    # Import on the warmup or request worker, never before the splash screen.
-    try:
-        from openai import OpenAI
-    except ImportError as exc:
-        raise RuntimeError("openai package not installed") from exc
-    return OpenAI(api_key=OPENAI_API_KEY, timeout=REQUEST_TIMEOUT_SEC, max_retries=0)
+    from responses_client import ResponsesClient
+    return ResponsesClient(OPENAI_API_KEY, REQUEST_TIMEOUT_SEC)
 
 
 def get_client(ch):
     with ch.session_lock:
         if ch.session is None:
-            # The app handles retries, including stop and manual retry.
             ch.session = create_client()
         return ch.session
 
 
 def warm_client(ch):
-    """Resolve the SDK's lazy imports during startup without issuing a request."""
+    """Prepare TLS on a worker without opening a network connection."""
     if OPENAI_API_KEY:
         try:
-            _ = get_client(ch).responses.create
+            get_client(ch)
         except Exception:
-            # Normal request handling reports SDK/configuration errors.
+            # Normal request handling reports client configuration errors.
             pass
 
 
@@ -1491,8 +1509,7 @@ def _openai_request(ch, is_f1, photo, text):
     started = time.time()
     stream = None
     try:
-        stream = client.responses.create(**kwargs)
-        ch.stream = stream
+        stream = client.stream(**kwargs)
         ch.step = "WAITING"
         if ch.cancel_event.is_set():
             raise RequestCancelled()
@@ -1507,7 +1524,10 @@ def _openai_request(ch, is_f1, photo, text):
             elif etype == "response.output_text.delta":
                 answer.append(getattr(event, "delta", "") or "")
             elif etype == "response.completed":
+                if not getattr(event.response, "id", None):
+                    raise RuntimeError("Missing response ID")
                 completed = event.response
+                break
             elif etype in ("response.failed", "response.incomplete", "error"):
                 raise RuntimeError("GPT response failed or was incomplete; retry the request")
     finally:
@@ -1516,7 +1536,6 @@ def _openai_request(ch, is_f1, photo, text):
                 stream.close()
             except Exception:
                 pass
-        ch.stream = None
         write_request_status(ch, counts, started, completed)
 
     if ch.cancel_event.is_set():
@@ -1531,12 +1550,8 @@ def _openai_request(ch, is_f1, photo, text):
 
 
 def _short_error(e):
-    """SDK errors carry a JSON blob and a URL; the deck has ~40 columns.
-    Pull the human-readable message out and keep it to one or two lines."""
-    text = str(e)
-    match = re.search(r"'message': ['\"](.+?)['\"](?:, ')", text)
-    msg = match.group(1) if match else text
-    msg = " ".join(msg.split())
+    """Keep connection errors brief on the small display."""
+    msg = " ".join(str(e).split())
     if len(msg) > 68:
         msg = msg[:65] + "..."
     return "%s: %s" % (type(e).__name__.replace("Error", ""), msg)
@@ -1579,32 +1594,12 @@ def cancel_request():
         chat.cancel_event.set()
         chat.step = "CANCELLING"
         if chat.thread is not None:
-            stream, session = chat.stream, chat.session
-            # If the upload has not returned a stream yet, close its HTTP
-            # client. A fresh client is needed for the next request.
-            if stream is None:
-                chat.session_needs_reset = True
+            session = chat.session
+            chat.session_needs_reset = True
 
             def close_connection():
-                try:
-                    if stream is not None:
-                        # close() alone can leave another thread blocked in
-                        # recv until the next chunk. Shutdown wakes that read
-                        # immediately, then normal SDK cleanup releases it.
-                        response = getattr(stream, "response", None)
-                        transport = getattr(response, "extensions", {}).get("network_stream")
-                        if transport is not None:
-                            try:
-                                sock = transport.get_extra_info("socket")
-                                if sock is not None:
-                                    sock.shutdown(socket.SHUT_RDWR)
-                            except (AttributeError, OSError):
-                                pass
-                        stream.close()
-                    elif session is not None:
-                        session.close()
-                except Exception:
-                    pass
+                if session is not None:
+                    session.close()
 
             chat.cancel_thread = threading.Thread(target=close_connection, daemon=True)
             chat.cancel_thread.start()
@@ -1675,9 +1670,17 @@ def chat_is_busy():
 def _run_capture(cap):
     """Release the preview and encode the pinned frame, or start a cold still."""
     global force_redraw
+    shutdown = None
     try:
-        if stop_viewfinder():
-            force_redraw = True
+        if cap.frame is not None:
+            # The pinned bytes are immutable. Overlap JPEG encoding with
+            # process cleanup, but retain camera ownership until both finish.
+            worker = threading.Thread(target=stop_viewfinder, daemon=True)
+            try:
+                worker.start()
+                shutdown = worker
+            except RuntimeError:
+                stop_viewfinder()
         if chat.cancel_event.is_set():
             return
         if cap.frame is not None:
@@ -1689,7 +1692,7 @@ def _run_capture(cap):
                 "rpicam-still", "-o", "-", "--width", str(PHOTO_W),
                 "--height", str(PHOTO_H), *CAMERA_PROFILE, "-q", str(UPLOAD_QUALITY),
                 "--buffer-count", "2", "--thumb", "none", "--denoise", "cdn_off",
-                "-n", "--immediate"],
+                "-n", "--immediate", *camera_plugins()],
                 capture_output=True, timeout=CAPTURE_TIMEOUT_SEC)
             if (result.returncode or not result.stdout.startswith(b"\xff\xd8")
                     or not result.stdout.endswith(b"\xff\xd9")):
@@ -1701,6 +1704,10 @@ def _run_capture(cap):
     except (OSError, ValueError, MemoryError, subprocess.SubprocessError) as exc:
         cap.error = str(exc)[:48] or "encoding failed"
     finally:
+        if shutdown is not None:
+            shutdown.join()
+        if cap.frame is not None:
+            force_redraw = True
         cap.frame = None
 
 

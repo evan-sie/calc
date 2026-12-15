@@ -39,7 +39,7 @@ class ChatTests(unittest.TestCase):
         app.chat.originals = app.photo_history.Originals(self.temp.name)
         self.addCleanup(app.chat.originals.close)
         self.trace = Path(self.temp.name) / 'status.json'
-        self.client = NS(responses=NS(create=self.create_response))
+        self.client = NS(stream=self.create_response, close=Mock())
         patches = [
             patch.object(app, 'create_client', return_value=self.client),
             patch.object(app, 'OPENAI_API_KEY', 'offline-test-placeholder'),
@@ -147,7 +147,7 @@ M = sqrt(M_y^2 + M_z^2) kN*m""".replace('~', chr(96))
                 self.assertEqual(row[1] + len(row[2]), 66)
             self.assertTrue(rows[-2][2].startswith('Photo 1'))
             self.assertEqual(rows[2][1:3], (0, 'GPT: Context or answer'))
-            self.assertEqual(rows[-1][1:3], (57, '> typing'))
+            self.assertEqual(rows[-1][1:3], (0, '> typing'))
             self.assertEqual(emit.call_args.args[2], 43)
             photo = app.chat.photos[0]
             photo.draw((6, 13), 66, 1, skip=3, visible=5)
@@ -163,6 +163,40 @@ M = sqrt(M_y^2 + M_z^2) kN*m""".replace('~', chr(96))
         indexed = app.photo_history.display_palette(ramp)
         self.assertGreater(len(indexed.getcolors()), 24)
         self.assertLessEqual(len(indexed.getcolors()), 128)
+
+    def test_draft_marker_stays_left_even_when_wrapped_or_showing_hint(self):
+        scr = Mock()
+        scr.getmaxyx.return_value = (17, 66)
+        for draft in ('', 'A', 'x' * 100):
+            with patch.object(app, 'sym_active', True):
+                app.draw_screen(scr, draft)
+            self.assertEqual(scr.addstr.call_args.args[:3], (16, 0, '> ' + draft[-63:]))
+
+    def test_exe_zoom_cycle_pans_and_releases_original(self):
+        buf = io.BytesIO()
+        app.Image.new('RGB', (2048, 1536), 'white').save(buf, 'JPEG')
+        app.chat.status_index = 0
+        app.add_photo_to_history(buf.getvalue())
+        scr = Mock()
+        scr.getmaxyx.return_value = (17, 66)
+        scr.getch.side_effect = [10, curses.KEY_RIGHT, 10, curses.KEY_ENTER, 10,
+                                10, curses.KEY_F2, curses.KEY_F2]
+        seen = []
+        def record(z, box):
+            seen.append((z.level, box, z.image))
+        with patch.object(app.photo_history, 'cell_size', return_value=(6, 13)), \
+                patch.object(app.photo_history.Zoom, 'draw', record), \
+                patch.object(app.chat.photos[0], 'draw') as fit:
+            app.show_photos(scr)
+        self.assertEqual(fit.call_count, 3)
+        self.assertEqual([s[0] for s in seen], [2, 2, 4, 8, 2])
+        self.assertEqual([b[2]-b[0] for _, b, _ in seen], [1584, 1584, 792, 396, 1584])
+        self.assertEqual([b[3]-b[1] for _, b, _ in seen], [768, 768, 384, 192, 768])
+        self.assertEqual(seen[0][1], seen[-1][1])
+        self.assertEqual(len({id(image) for _, _, image in seen}), 2)
+        for _, _, image in seen:
+            with self.assertRaises(ValueError):
+                image.getpixel((0, 0))
 
     def test_zoom_reads_only_selected_original_on_demand(self):
         store = app.chat.originals
@@ -493,6 +527,7 @@ M = sqrt(M_y^2 + M_z^2) kN*m""".replace('~', chr(96))
                 closed.set()
 
         self.bad_stream = BlockingStream()
+        self.client.close = closed.set
         app.chat.prev_response_id = 'previous_good_turn'
         app.send_message('Stop this question', 70)
         self.assertTrue(entered.wait(1))
@@ -521,7 +556,7 @@ M = sqrt(M_y^2 + M_z^2) kN*m""".replace('~', chr(96))
                 raise AssertionError('Stop did not close client')
             raise ConnectionError('upload closed')
 
-        self.client.responses.create = upload
+        self.client.stream = upload
         self.client.close = closed.set
         app.chat.prev_response_id = 'old_context'
         app.send_message('Cancel during request setup', 70)
@@ -532,7 +567,7 @@ M = sqrt(M_y^2 + M_z^2) kN*m""".replace('~', chr(96))
         self.assertIsNone(app.chat.session)
         self.assertEqual(app.chat.prev_response_id, 'old_context')
         self.assertEqual(len(self.calls), 1)
-        self.client.responses.create = self.create_response
+        self.client.stream = self.create_response
         app.send_message('Try again', 70)
         self.pump()
         self.assertEqual(app.chat.status, 'idle')
@@ -699,17 +734,14 @@ M = sqrt(M_y^2 + M_z^2) kN*m""".replace('~', chr(96))
         self.assertIsNone(app.chat.answer)
         self.assertEqual(app.chat.prev_response_id, 'previous_good_turn')
 
-    def test_stop_shuts_down_socket_before_closing_stream(self):
-        actions = []
-        sock = NS(shutdown=lambda how: actions.append(('shutdown', how)))
-        transport = NS(get_extra_info=lambda key: sock if key == 'socket' else None)
-        app.chat.stream = NS(response=NS(extensions={'network_stream': transport}),
-                             close=lambda: actions.append(('close', None)))
+    def test_stop_interrupts_active_transport_and_invalidates_session(self):
+        app.chat.session = self.client
         app.chat.status = 'working'
         app.chat.thread = NS(is_alive=lambda: True)
         self.assertTrue(app.cancel_request())
         app.chat.cancel_thread.join(1)
-        self.assertEqual(actions, [('shutdown', socket.SHUT_RDWR), ('close', None)])
+        self.client.close.assert_called_once()
+        self.assertTrue(app.chat.session_needs_reset)
 
     def test_camera_failure_does_not_send_api_request(self):
         app.chat.prev_response_id = 'notes_context'

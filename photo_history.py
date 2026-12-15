@@ -131,14 +131,25 @@ def _emit(data, row, left):
 
 
 class Zoom:
-    """Native pixels from one decoded upload. No cached full-size crops."""
+    """Pan in original coordinates, scaling just the visible crop."""
     def __init__(self, image):
         self.image = image
         self.x, self.y = image.width // 2, image.height // 2
+        self.level = self.maximum = 1
+
+    def start(self, cell, columns, rows):
+        fit_w = min(256, cell[0] * columns)
+        fit_h = min(192, rows * cell[1] // 6 * 6)
+        self.maximum = 2
+        while self.maximum < 8 and (fit_w * self.maximum < self.image.width or
+                                    fit_h * self.maximum < self.image.height):
+            self.maximum *= 2
+        self.level = 2
 
     def bounds(self, cell, columns, rows, dx=0, dy=0):
-        w = min(self.image.width, columns * cell[0])
-        h = min(self.image.height, rows * cell[1] // 6 * 6)
+        scale = self.maximum // self.level
+        w = min(self.image.width, columns * cell[0] * scale)
+        h = min(self.image.height, rows * cell[1] // 6 * 6 * scale)
         left = min(max(0, self.x - w//2 + dx * w//2), self.image.width - w)
         top = min(max(0, self.y - h//2 + dy * h//2), self.image.height - h)
         self.x, self.y = left + w//2, top + h//2
@@ -146,6 +157,10 @@ class Zoom:
 
     def draw(self, box):
         with self.image.crop(box) as region:
+            scale = self.maximum // self.level
+            if scale > 1:
+                region.thumbnail((region.width // scale, region.height // scale),
+                                 Image.Resampling.BILINEAR)
             _emit(sixel(display_palette(region)), 1, 0)
 
     def close(self):

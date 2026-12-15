@@ -8,6 +8,7 @@ runtime files into place.
 
 - `casio_ai.py` -> `/root/casio_ai.py`
 - `photo_history.py` -> `/root/photo_history.py`
+- `responses_client.py` -> `/root/responses_client.py`
 - `wifi_manager.py` -> `/root/wifi_manager.py`
 - `run_ai.sh` -> `/root/run_ai.sh`
 - `setup_calc.sh` -> `/root/setup_calc.sh`
@@ -29,6 +30,7 @@ Run these commands from the cloned repo on the Raspberry Pi:
 ```bash
 install -m 755 casio_ai.py /root/casio_ai.py
 install -m 644 photo_history.py /root/photo_history.py
+install -m 644 responses_client.py /root/responses_client.py
 install -m 644 wifi_manager.py /root/wifi_manager.py
 install -m 755 run_ai.sh /root/run_ai.sh
 install -m 755 setup_calc.sh /root/setup_calc.sh
@@ -42,7 +44,7 @@ install -m 644 config/wayvnc/config /root/.config/wayvnc/config
 
 mkdir -p /root/cg-virtual-monitor
 cp -a cg-virtual-monitor/vnc-client /root/cg-virtual-monitor/
-cmake -S /root/cg-virtual-monitor/vnc-client -B /root/cg-virtual-monitor/vnc-client/build
+cmake -S /root/cg-virtual-monitor/vnc-client -B /root/cg-virtual-monitor/vnc-client/build -DCMAKE_C_FLAGS=-O2
 cmake --build /root/cg-virtual-monitor/vnc-client/build -j2
 
 install -m 644 systemd/cyberdeck.service /etc/systemd/system/cyberdeck.service
@@ -53,6 +55,21 @@ systemctl daemon-reload
 systemctl enable cyberdeck.service
 systemctl disable wifi-ensure.service || true
 systemctl enable --now wifi-ensure.timer
+```
+
+## Offline checks
+
+From the repository root on the Pi, with bridge dependencies installed,
+run these checks without opening the camera or sending an API request.
+
+```bash
+python3 -m unittest discover -s tests -q
+checks=$(mktemp -d)
+cc -std=c11 -O2 tests/test_frame.c -o "$checks/frame" && "$checks/frame"
+cc -std=gnu11 -O2 $(pkg-config --cflags libusb-1.0 sdl2 libvncclient) \
+    tests/test_bridge.c /usr/local/lib/libfxlink.a \
+    $(pkg-config --libs libusb-1.0 sdl2 libvncclient) -lm \
+    -o "$checks/bridge" && "$checks/bridge"
 ```
 
 ## OpenAI API Key
@@ -73,8 +90,9 @@ If a key is missing, the deck still starts and says so in the chat rather than
 failing silently.
 
 The only backend is `gpt-6.2-sol` at reasoning effort `high`, using the OpenAI
-Responses API. Install the `openai` Python package; `google-genai` is no longer
-needed. Existing `GEMINI_API_KEY` entries are ignored.
+Responses API. The streaming HTTPS client uses Python's standard library
+and the system CA certificates. Install `ca-certificates` and `python3-pil`.
+Neither provider SDK is required. Existing `GEMINI_API_KEY` entries are ignored.
 
 ## Class Notes
 
@@ -121,9 +139,9 @@ to shorten processing. The sensor is off between shots. Install
 
 Use foot with SIXEL enabled (the default). Messages and photos you send
 appear on the right. Left jumps to an earlier photo and Right to the latest
-chat line. Press F4 then F5 to browse previews. EXE opens a 1:1 crop of the
-original JPEG. Pan with the arrows and press EXE or F2 to fit the photo.
-F2 from the fitted preview returns to chat.
+chat line. Press F4 then F5 to browse previews. EXE cycles through 2x,
+4x, 8x and fit. The 8x view shows native pixels from the 2048 x 1536 JPEG.
+Pan with the arrows. F2 returns to fit, then F2 again returns to chat.
 
 The app holds small previews in memory. It stores the original JPEGs in
 one private, anonymous temporary file under the app user's home directory

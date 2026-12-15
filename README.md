@@ -3024,3 +3024,25 @@ If a request arrives during startup, the status shows Preparing GPT.
 Offline tests on the Pi measured about 1.9 MiB of extra process memory for
 ten synthetic photo entries and about 12.5 MiB while zoomed. The process
 returned to its prior memory range after closing the viewer.
+
+## 2026-12-15 - Drafts, zoom levels and performance
+
+The input marker and draft stay on the left, including when a long draft
+scrolls. Once sent, messages appear on the right. Open photos with F4
+then F5. For a 2048x1536 upload, EXE cycles through 2x, 4x, 8x (native
+pixels) and fit. Pan with the arrows. F2 returns to fit immediately and
+releases the decoded JPEG. F2 from fit goes back to the chat.
+
+The app now uses Python HTTPS and streamed Responses events in place of
+the SDK. TLS preparation stays on a worker. An offline Pi comparison
+measured about 0.22 seconds and 8.6 MiB of added resident memory for
+client setup, down from 13 seconds and about 56 MiB. This measures
+startup work, not hotspot throughput or answer latency.
+
+The camera remains off between captures unless the viewfinder is open.
+The preview uses less buffering and the selected frame encodes while
+the preview shuts down. Two low-light Pi tests reached a simulated
+upload in about 0.18 seconds from preview. Direct F1 took 1.31 to 1.82
+seconds across three trials. The bridge converts changed screen regions
+and skips duplicate frames. USB still receives a complete image on each
+visible change and on reconnect.

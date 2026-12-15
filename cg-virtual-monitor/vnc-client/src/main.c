@@ -8,9 +8,7 @@
 #include <stdbool.h>
 #include <time.h>
 
-/* Size of the calculator display */
-#define CALC_WIDTH 396
-#define CALC_HEIGHT 224
+#include "frame.h"
 /* Number of monitors */
 #define MONITOR_COUNT 2
 
@@ -32,6 +30,8 @@ struct monitor {
     uint16_t *fb16_be_tmp;
     /* Update flag for the calculator */
     bool needs_update;
+    bool force_frame;
+    struct damage dirty;
     /* Whether the client has itself received any framebuffer yet */
     bool client_has_fb;
     bool f3_down;
@@ -84,6 +84,12 @@ static void cleanup(void)
     fxlink_device_list_stop(&app.devices);
     if(app.libusb_ctx)
         libusb_exit(app.libusb_ctx);
+}
+
+static void fb_damage(rfbClient *client, int x, int y, int w, int h)
+{
+    struct monitor *mon = rfbClientGetClientData(client, NULL);
+    mark_damage(&mon->dirty, x, y, w, h);
 }
 
 /* Handle a framebuffer update. We immediately display to the SDL window but
@@ -257,6 +263,7 @@ static struct monitor *monitor_create(char *server)
     }
     rfbClientSetClientData(client, NULL, mon);
 
+    client->GotFrameBufferUpdate = fb_damage;
     client->FinishedFrameBufferUpdate = fb_update;
     client->width = CALC_WIDTH;
     client->height = CALC_HEIGHT;
@@ -365,6 +372,7 @@ void monitor_update(struct monitor *mon, int mon_id)
             log_("starting virtual monitor #%d on %s (serial: %s)\n",
                 mon_id, id, fdev->calc->serial);
             mon->calc = fdev;
+            mon->force_frame = true;
             mon->calc_unique_id = fdev->dp;
             fxlink_device_start_bulk_IN(fdev);
             mon->needs_update = true;
@@ -386,32 +394,21 @@ void monitor_update(struct monitor *mon, int mon_id)
 
     /* Send new frames */
     if(app.display_calc && mon->needs_update && mon->calc && !mon->calc->comm->ftransfer_OUT) {
-        if(mon->client_has_fb) {
-            uint32_t *fb = (void *)mon->client->frameBuffer;
-            int min_w = min(mon->client->width, CALC_WIDTH);
-            int min_h = min(mon->client->height, CALC_HEIGHT);
-
-            memset(mon->fb16_be_tmp, 0, CALC_WIDTH * CALC_HEIGHT * 2);
-
-            for(int y = 0; y < min_h; y++)
-            for(int x = 0; x < min_w; x++) {
-                uint32_t color = fb[y * mon->client->width + x];
-                int R = (color >> 16) & 0xff;
-                int G = (color >> 8) & 0xff;
-                int B = (color & 0xff);
-
-                /* Conversion to RGB565 */
-                uint16_t c = ((R & 0xf8)<<8) | ((G & 0xfc)<<3) | ((B & 0xf8)>>3);
-                mon->fb16_be_tmp[CALC_WIDTH * y + x] = (c >> 8) | (c << 8);
-            }
-        }
-        else {
-            memset(mon->fb16_be_tmp, 0x55, CALC_WIDTH * CALC_HEIGHT * 2);
+        if(!mon->client_has_fb)
+            return;
+        if(!prepare_frame(mon->fb16_be_tmp, mon->fb16_be,
+                (const uint32_t *)mon->client->frameBuffer,
+                mon->client->width, mon->client->height, mon->dirty, mon->force_frame)) {
+            mon->needs_update = false;
+            mon->dirty = (struct damage){0};
+            return;
         }
 
         if(fxlink_device_start_bulk_OUT(mon->calc, "cgvm", "fb",
-                mon->fb16_be_tmp, CALC_WIDTH * CALC_HEIGHT * 2, false)) {
+                mon->fb16_be_tmp, FRAME_BYTES, false)) {
             mon->needs_update = false;
+            mon->force_frame = false;
+            mon->dirty = (struct damage){0};
             uint16_t *tmp = mon->fb16_be_tmp;
             mon->fb16_be_tmp = mon->fb16_be;
             mon->fb16_be = tmp;
